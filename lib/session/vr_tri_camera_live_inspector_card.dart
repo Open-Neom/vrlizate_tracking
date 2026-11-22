@@ -147,8 +147,11 @@ class _VrTriCameraLiveInspectorCardState
               const SizedBox(height: 8),
               const Text(
                 'Miniaturas de luminancia 24 × 18; no son video completo. '
-                'El mando usa una lente cada vez. No se ha medido la posición 3D de manos o pies.',
+                'El mando usa una lente cada vez. La comparativa en tiempo real '
+                'muestra la coincidencia angular/métrica estimada entre Visor y Joystick 2D.',
               ),
+              const SizedBox(height: 10),
+              _buildDualDeviceComparatorCard(service),
               const Divider(height: 24, color: Colors.white24),
               SwitchListTile.adaptive(
                 key: const ValueKey(
@@ -545,6 +548,135 @@ class _VrTriCameraLiveInspectorCardState
       ),
     ],
   );
+
+  Widget _buildDualDeviceComparatorCard(VrSpatialTrackingService service) {
+    final profile = service.visorCameraFovProfile;
+    final comp = service.latestHandComparison;
+    final thermal = service.activeThermalPolicy;
+    final boundary = service.latestBoundaryState;
+    String fmtVec(dynamic v) {
+      if (v == null) return '—';
+      final x = (v.x * 100 as double).round();
+      final y = (v.y * 100 as double).round();
+      final z = (-v.z * 100 as double).round();
+      return '(${x}cm, ${y}cm, ${z}cm)';
+    }
+
+    return Container(
+      key: const ValueKey('vr_dual_device_hand_comparator_card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF071020),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: profile.hasUltraWideFisheye
+              ? const Color(0xFF34D399)
+              : const Color(0xFF38BDF8),
+          width: 1.0,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                profile.hasUltraWideFisheye
+                    ? Icons.panorama_fisheye_rounded
+                    : Icons.camera_alt_outlined,
+                size: 15,
+                color: profile.hasUltraWideFisheye
+                    ? const Color(0xFF34D399)
+                    : const Color(0xFF7DD3FC),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Comparativa Visor ↔ Joystick 2D · ${profile.badgeLabel}',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11.2,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              TextButton(
+                key: const ValueKey('vr_verify_fisheye_fov_btn'),
+                onPressed: () =>
+                    unawaited(service.refreshVisorCameraFovProfile()),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 26),
+                ),
+                child: const Text('Verificar FOV', style: TextStyle(fontSize: 10)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            comp?.summaryBadge ??
+                'Activa Passthrough o la cámara del Joystick 2D para comparar posiciones de manos en vivo.',
+            style: const TextStyle(
+              color: Color(0xFF7DD3FC),
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Visor (C1): D=${fmtVec(comp?.visorRightMeters)} · '
+            'I=${fmtVec(comp?.fusedLeftMeters)}  |  '
+            'Joystick (2D): ${fmtVec(comp?.joystickRightMeters)}',
+            style: const TextStyle(color: Colors.white70, fontSize: 10),
+          ),
+          if (comp?.agreementPercent != null) ...[
+            const SizedBox(height: 4),
+            LinearProgressIndicator(
+              value: (comp!.agreementPercent! / 100.0).clamp(0.0, 1.0),
+              minHeight: 4,
+              backgroundColor: Colors.white12,
+              color: comp.agreementPercent! >= 70
+                  ? const Color(0xFF34D399)
+                  : const Color(0xFFFBBF24),
+            ),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            'Térmico: ${thermal.statusLabel} · '
+            'Guardián ARCore: ${boundary.planeCount} planos'
+            '${boundary.floorY != null ? ' (piso ${boundary.floorY!.toStringAsFixed(2)} m)' : ''}',
+            style: const TextStyle(color: Color(0xFFFDE68A), fontSize: 9.8),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              FilterChip(
+                key: const ValueKey('vr_inspector_air_paint_chip'),
+                label: Text(
+                  service.airPaintEnabled ? 'Air Paint ON' : 'Air Paint MR',
+                  style: const TextStyle(fontSize: 10),
+                ),
+                selected: service.airPaintEnabled,
+                onSelected: service.setAirPaintEnabled,
+              ),
+              FilterChip(
+                key: const ValueKey('vr_inspector_room_planes_chip'),
+                label: const Text(
+                  'Planos + Profundidad ARCore',
+                  style: TextStyle(fontSize: 10),
+                ),
+                selected: service.arCoreRoomScanningEnabled,
+                onSelected: service.setArCoreRoomScanningEnabled,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _mixChip(
     String label,

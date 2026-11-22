@@ -9,7 +9,12 @@ import 'package:flutter/widgets.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vector_math/vector_math.dart' as vm;
-import 'package:vrlizate/vrlizate.dart' show ControllerHand;
+import 'package:vrlizate/vrlizate.dart'
+    show
+        ControllerHand,
+        VrDeviceThermalGovernor,
+        VrHeadPoseFusion,
+        VrThermalPolicy;
 import 'package:vrlizate_avatar/vrlizate_avatar.dart';
 import 'package:vrlizate_scene/vrlizate_scene.dart';
 import '../beacon/vr_desktop_autonomous_bridge.dart';
@@ -18,6 +23,7 @@ import '../beacon/vr_desktop_beacon_models.dart';
 import '../beacon/vr_desktop_beacon_wire.dart';
 import '../beacon/vr_desktop_capabilities.dart';
 import 'vr_device_profiler.dart';
+import 'vr_dual_device_hand_comparator.dart';
 import 'vr_passthrough_camera_feed.dart'
     show activeSharedPassthroughCameraSession;
 import 'vr_visual_tracking_session.dart';
@@ -74,7 +80,16 @@ class AndroidVrSpatialTrackingPlatform
 
   @override
   Future<Map<dynamic, dynamic>> start() async =>
-      await _methods.invokeMapMethod('start') ?? {};
+      await _methods.invokeMapMethod('start', <String, Object>{
+        'enablePlanes': enableRoomPlanesAndDepth,
+        'enableDepth': enableRoomPlanesAndDepth,
+        'enableLightEstimation': enableRoomPlanesAndDepth,
+      }) ??
+      {};
+
+  /// Opt-in flag to enable ARCore plane finding, Depth API, and Environmental
+  /// HDR light estimation on the next [start] call.
+  bool enableRoomPlanesAndDepth = false;
 
   @override
   Future<void> stop() => _methods.invokeMethod<void>('stop');
@@ -162,6 +177,25 @@ class VrSpatialTrackingService extends ChangeNotifier
   final VrSyntheticLidarScanner syntheticLidarScanner =
       VrSyntheticLidarScanner();
   final VrEMudraEngine eMudraEngine = VrEMudraEngine();
+  final VrHeadPoseFusion headPoseFusion = VrHeadPoseFusion();
+  final VrRoomBoundaryGuardian roomGuardian = VrRoomBoundaryGuardian();
+  final VrDeviceThermalGovernor deviceThermalGovernor =
+      VrDeviceThermalGovernor();
+  final VrDualDeviceHandFusionEngine dualHandFusion =
+      VrDualDeviceHandFusionEngine();
+  static const List<Color> airPaintPalette = <Color>[
+    Color(0xFF00E5FF),
+    Color(0xFF34D399),
+    Color(0xFFFBBF24),
+    Color(0xFFF43F5E),
+    Color(0xFFA78BFA),
+  ];
+  bool _airPaintEnabled = false;
+  int _airPaintColorIndex = 0;
+  final List<VrAirPaintStroke> _airPaintStrokes = <VrAirPaintStroke>[];
+  bool _airPaintStrokeOpen = false;
+  double? _latestArCoreDepthMeters;
+  bool _arCoreRoomScanningEnabled = false;
   VrEMudraFusionState _latestEMudraState = VrEMudraFusionState.idle;
   bool _showSpatialBoundingBoxes = false;
   bool _preferUltraWideCamera = true;
@@ -425,6 +459,115 @@ class VrSpatialTrackingService extends ChangeNotifier
     _activeExperienceLabel = label.trim();
   }
 
+  bool get airPaintEnabled => _airPaintEnabled;
+  Color get activePaintColor => airPaintPalette[_airPaintColorIndex];
+  List<VrAirPaintStroke> get airPaintStrokes =>
+      List<VrAirPaintStroke>.unmodifiable(_airPaintStrokes);
+  double? get latestArCoreDepthMeters => _latestArCoreDepthMeters;
+  bool get arCoreRoomScanningEnabled => _arCoreRoomScanningEnabled;
+  VrCameraFovProfile get visorCameraFovProfile => dualHandFusion.visorProfile;
+  VrDualDeviceHandComparison? get latestHandComparison =>
+      dualHandFusion.latestComparison;
+  VrThermalPolicy get activeThermalPolicy => deviceThermalGovernor.activePolicy;
+  VrRoomBoundaryState get latestBoundaryState =>
+      roomGuardian.evaluate(_latestHeadPosition);
+
+  void setAirPaintEnabled(bool value) {
+    if (_disposed || _airPaintEnabled == value) return;
+    _airPaintEnabled = value;
+    if (!value) _airPaintStrokeOpen = false;
+    notifyListeners();
+  }
+
+  void cycleAirPaintColor() {
+    if (_disposed) return;
+    _airPaintColorIndex = (_airPaintColorIndex + 1) % airPaintPalette.length;
+    _airPaintStrokeOpen = false;
+    notifyListeners();
+  }
+
+  void clearAirPaintStrokes() {
+    if (_disposed) return;
+    _airPaintStrokes.clear();
+    _airPaintStrokeOpen = false;
+    notifyListeners();
+  }
+
+  void setRoomGuardianEnabled(bool value) {
+    if (_disposed || roomGuardian.enabled == value) return;
+    roomGuardian.enabled = value;
+    notifyListeners();
+  }
+
+  void setArCoreRoomScanningEnabled(bool value) {
+    if (_disposed || _arCoreRoomScanningEnabled == value) return;
+    _arCoreRoomScanningEnabled = value;
+    final p = _platform;
+    if (p is AndroidVrSpatialTrackingPlatform) {
+      p.enableRoomPlanesAndDepth = value;
+    }
+    notifyListeners();
+  }
+
+  /// Queries static rear camera capabilities once to verify whether this
+  /// smartphone exposes a true Ultra-Wide / Fisheye lens (e.g. S25 Ultra 0.6x
+  /// ~120° FOV) without prompting for permissions or starting camera capture.
+  Future<VrCameraFovProfile> refreshVisorCameraFovProfile() async {
+    if (_disposed) return dualHandFusion.visorProfile;
+    try {
+      final support = await _platform.availability();
+      final devices = support['cameraDevices'] as List?;
+      if (devices != null) {
+        dualHandFusion.updateVisorCameraDevices(devices);
+        notifyListeners();
+      }
+    } catch (_) {
+      /* Keep current profile on unsupported platforms. */
+    }
+    return dualHandFusion.visorProfile;
+  }
+
+  /// Updates the proactive [deviceThermalGovernor] from an Android
+  /// `PowerManager.currentThermalStatus` integer (`0..6`).
+  bool updateAndroidThermalStatus(int? androidThermalStatus) {
+    if (_disposed) return false;
+    final changed = deviceThermalGovernor.update(
+      measuredLevel: VrDeviceThermalGovernor.fromAndroidThermalStatus(
+        androidThermalStatus,
+      ),
+      nowMs: _nowUs ~/ 1000,
+    );
+    if (changed) notifyListeners();
+    return changed;
+  }
+
+  /// Appends a live 3D Air Paint point when [drawing] is active (hand pinch or
+  /// `A` button while Air Paint mode is turned on).
+  void recordAirPaintSample(vm.Vector3? point, {required bool drawing}) {
+    if (!_airPaintEnabled || point == null || !drawing) {
+      _airPaintStrokeOpen = false;
+      return;
+    }
+    if (!_airPaintStrokeOpen || _airPaintStrokes.isEmpty) {
+      _airPaintStrokes.add(
+        VrAirPaintStroke(color: activePaintColor, points: [point.clone()]),
+      );
+      if (_airPaintStrokes.length > 32) {
+        _airPaintStrokes.removeAt(0);
+      }
+      _airPaintStrokeOpen = true;
+      return;
+    }
+    final active = _airPaintStrokes.last;
+    if (active.points.isEmpty ||
+        (active.points.last - point).length >= 0.012) {
+      active.points.add(point.clone());
+      if (active.points.length > 180) {
+        active.points.removeAt(0);
+      }
+    }
+  }
+
   @override
   VrTrackedHandsSnapshot? sampleTrackedHands() {
     if (_disposed) return null;
@@ -433,14 +576,38 @@ class VrSpatialTrackingService extends ChangeNotifier
           .predictLatestSolution()
           ?.toTrackedHandsSnapshot();
       if (beaconHands != null && beaconHands.hasTrackedHand) {
+        final active = beaconHands.activePointingHand ?? beaconHands.right;
+        recordAirPaintSample(
+          active?.headRelativeMeters,
+          drawing: active?.isPinching ?? false,
+        );
         return beaconHands;
       }
       // When Desktop Estación Faro is actively tracking, do not spawn 2D
       // skin-color heuristic hands while the user's hands rest below the desk.
       if (!_simulationActive) return null;
     }
-    // Fallback to Visor Ultra-Wide camera / Joystick upward camera hand pose
-    // in standalone 1D/2D modes (requires >= 3 consecutive frames to avoid noise).
+
+    // Live Dual-Device 2D Hand Fusion (Visor Fisheye/Standard + 2D Joystick
+    // camera comparison with OneEuro smoothing and Left+Right hand tracking).
+    final extPinch =
+        _latestEMudraState.activeMudra == VrCanonicalEMudra.gyanConfirm
+        ? 0.90
+        : 0.0;
+    final fused = dualHandFusion.sampleFusedHands(
+      nowMicros: _nowUs,
+      externalPinchStrength: extPinch,
+    );
+    if (fused != null && fused.hasTrackedHand) {
+      final active = fused.activePointingHand ?? fused.right ?? fused.left;
+      recordAirPaintSample(
+        active?.headRelativeMeters,
+        drawing: active?.isPinching ?? false,
+      );
+      return fused;
+    }
+
+    // Legacy fallback for simulated / streak-confirmed single-hand heuristics.
     final visorConfirmed =
         _visorHandDetected && (_simulationActive || _visorHandStreak >= 3);
     final joyConfirmed =
@@ -448,31 +615,39 @@ class VrSpatialTrackingService extends ChangeNotifier
         (_simulationActive || _joystickHandStreak >= 3);
     if (visorConfirmed || joyConfirmed) {
       final uv = visorConfirmed ? _visorHandUv : _joystickHandUv;
-      final estDepth = visorConfirmed ? 0.58 : 0.62;
-      final rel = vm.Vector3(
-        (uv.x - 0.5) * 0.52,
-        (0.5 - uv.y) * 0.38 - 0.10,
-        -estDepth,
-      );
+      final estDepth = visorConfirmed
+          ? (_latestArCoreDepthMeters ?? 0.56)
+          : 0.62;
+      final rel = visorConfirmed
+          ? dualHandFusion.visorProfile.projectUvToHeadRelativeMeters(
+              uv.x,
+              uv.y,
+              depthMeters: estDepth,
+            )
+          : vm.Vector3(
+              (uv.x - 0.5) * 0.52,
+              (0.5 - uv.y) * 0.38 - 0.10,
+              -estDepth,
+            );
       final conf = visorConfirmed
           ? 0.58
           : (_joystickHandConfidence * 1.5).clamp(0.32, 0.70);
-      return VrTrackedHandsSnapshot(
+      final snap = VrTrackedHandsSnapshot(
         right: VrTrackedHandSample(
           headRelativeMeters: rel,
           confidence: conf,
           raised: uv.y < 0.62,
-          pinchStrength:
-              _latestEMudraState.activeMudra == VrCanonicalEMudra.gyanConfirm
-              ? 0.90
-              : 0.0,
+          pinchStrength: extPinch,
         ),
         timestampMicros: _nowUs,
         sourceLabel: visorConfirmed
-            ? 'Cámara Visor Ultra-Wide'
-            : 'Cámara Joystick',
+            ? dualHandFusion.visorProfile.badgeLabel
+            : 'Cámara Joystick 2D',
       );
+      recordAirPaintSample(rel, drawing: extPinch >= 0.72);
+      return snap;
     }
+    recordAirPaintSample(null, drawing: false);
     return null;
   }
 
@@ -1184,6 +1359,9 @@ class VrSpatialTrackingService extends ChangeNotifier
 
     int edges = 0, skin = 0;
     double sumU = 0, sumV = 0;
+    int leftSkin = 0, rightSkin = 0;
+    double leftSumU = 0, leftSumV = 0;
+    double rightSumU = 0, rightSumV = 0;
     for (int gy = 1; gy < 11; gy++) {
       final py = ((gy + .5) * image.height / 12).floor().clamp(
         1,
@@ -1213,9 +1391,20 @@ class VrSpatialTrackingService extends ChangeNotifier
               cb <= 136 &&
               cr >= 133 &&
               cr <= 183) {
+            final nu = (gx + .5) / 16;
+            final nv = (gy + .5) / 12;
             skin++;
-            sumU += (gx + .5) / 16;
-            sumV += (gy + .5) / 12;
+            sumU += nu;
+            sumV += nv;
+            if (gx < 8) {
+              leftSkin++;
+              leftSumU += nu;
+              leftSumV += nv;
+            } else {
+              rightSkin++;
+              rightSumU += nu;
+              rightSumV += nv;
+            }
           }
         }
       }
@@ -1226,6 +1415,24 @@ class VrSpatialTrackingService extends ChangeNotifier
     _visorHandStreak = hasSkinCluster ? (_visorHandStreak + 1).clamp(0, 30) : 0;
     _visorHandDetected = hasSkinCluster;
     if (_visorHandDetected) _visorHandUv = vm.Vector2(sumU / skin, sumV / skin);
+    final leftConf = leftSkin >= 5 ? (leftSkin / 18.0).clamp(0.32, 0.88) : 0.0;
+    final rightConf = rightSkin >= 5
+        ? (rightSkin / 18.0).clamp(0.32, 0.88)
+        : 0.0;
+    if (_visorHandStreak >= 2 || leftConf > 0 || rightConf > 0) {
+      dualHandFusion.updateVisorObservation(
+        timestampMicros: _nowUs,
+        leftUv: leftSkin >= 5
+            ? vm.Vector2(leftSumU / leftSkin, leftSumV / leftSkin)
+            : null,
+        leftConfidence: leftConf,
+        rightUv: rightSkin >= 5
+            ? vm.Vector2(rightSumU / rightSkin, rightSumV / rightSkin)
+            : null,
+        rightConfidence: rightConf,
+        measuredDepthMeters: _latestArCoreDepthMeters,
+      );
+    }
     _evaluateTriCameraEMudras();
     _triggerUltrasonicPingIfDue();
     notifyListeners();
@@ -1406,6 +1613,20 @@ class VrSpatialTrackingService extends ChangeNotifier
       _joystickHandUv = vm.Vector2(
         handU.clamp(0.0, 1.0),
         handV.clamp(0.0, 1.0),
+      );
+      dualHandFusion.updateJoystickObservation(
+        timestampMicros: now,
+        handUv: _joystickHandUv,
+        confidence: handConfidence.clamp(0.0, 1.0),
+        cameraRole: _joystickActiveCameraRole,
+        acousticRangeMeters: rangeMeters,
+      );
+    } else {
+      dualHandFusion.updateJoystickObservation(
+        timestampMicros: now,
+        handUv: null,
+        confidence: 0.0,
+        cameraRole: _joystickActiveCameraRole,
       );
     }
     // The camera currently supplies sparse 2D heuristics, without calibrated
@@ -2181,6 +2402,10 @@ class VrSpatialTrackingService extends ChangeNotifier
     try {
       final support = await _platform.availability();
       if (_disposed || revision != _enableRevision) return false;
+      final camDevices = support['cameraDevices'] as List?;
+      if (camDevices != null) {
+        dualHandFusion.updateVisorCameraDevices(camDevices);
+      }
       if (support['supported'] != true || support['installed'] != true) {
         _setStatus(false, support['reason'] as String? ?? 'unsupported');
         return false;
@@ -2407,6 +2632,77 @@ class VrSpatialTrackingService extends ChangeNotifier
     _lastReceiptUs = _nowUs;
     _streamRecoveryUsed = false;
     final posVec = vm.Vector3(p[0], p[1], p[2]);
+    // Feed decoupled SLAM 6DoF Kalman Rewind/Replay fusion engine.
+    headPoseFusion.addSlamPose(
+      captureTimestampNs: frame,
+      cameraPosition: posVec,
+      cameraOrientation: orientation,
+    );
+    // Optional ARCore planes (floor alignment + Room Boundary Guardian),
+    // Depth API center distance, Environmental HDR light, and thermal telemetry.
+    final rawDepth = raw['centerDepthMeters'];
+    if (rawDepth is num && rawDepth.isFinite && rawDepth > 0.15 && rawDepth < 6.0) {
+      _latestArCoreDepthMeters = rawDepth.toDouble();
+    }
+    final rawPlanes = raw['planes'];
+    if (rawPlanes is List) {
+      final parsed = <VrRoomPlane>[];
+      for (final item in rawPlanes) {
+        if (item is! Map) continue;
+        final c = _finiteValues(item['center'], 3);
+        final n = _finiteValues(item['normal'], 3);
+        final ex = (item['extentX'] as num?)?.toDouble();
+        final ez = (item['extentZ'] as num?)?.toDouble();
+        final id = item['id']?.toString();
+        if (c == null || n == null || ex == null || ez == null || id == null) {
+          continue;
+        }
+        parsed.add(
+          VrRoomPlane(
+            id: id,
+            isVertical: item['isVertical'] == true,
+            center: vm.Vector3(c[0], c[1], c[2]),
+            extentX: ex,
+            extentZ: ez,
+            normal: vm.Vector3(n[0], n[1], n[2]),
+          ),
+        );
+      }
+      roomGuardian.updatePlanes(parsed);
+      if (roomGuardian.floorY != null) {
+        headPoseFusion.setDetectedFloorY(roomGuardian.floorY!);
+      }
+    }
+    final rawLight = raw['lightEstimate'];
+    if (rawLight is Map && rawLight['valid'] == true) {
+      final dir = _finiteValues(rawLight['direction'], 3);
+      final rgb = _finiteValues(rawLight['ambientRgb'], 3);
+      final intensity = (rawLight['intensity'] as num?)?.toDouble() ?? 1.0;
+      if (dir != null && rgb != null && intensity.isFinite) {
+        roomGuardian.updateLightEstimate(
+          VrRoomLightEstimate(
+            mainLightDirection: vm.Vector3(dir[0], dir[1], dir[2]).normalized(),
+            mainLightIntensity: intensity.clamp(0.1, 3.0),
+            ambientColor: Color.fromARGB(
+              255,
+              (rgb[0].clamp(0.0, 1.0) * 255).round(),
+              (rgb[1].clamp(0.0, 1.0) * 255).round(),
+              (rgb[2].clamp(0.0, 1.0) * 255).round(),
+            ),
+            valid: true,
+          ),
+        );
+      }
+    }
+    final rawThermal = raw['thermalStatus'];
+    if (rawThermal is int) {
+      deviceThermalGovernor.update(
+        measuredLevel: VrDeviceThermalGovernor.fromAndroidThermalStatus(
+          rawThermal,
+        ),
+        nowMs: _nowUs ~/ 1000,
+      );
+    }
     _latestHeadPosition = vm.Vector3(
       posVec.x,
       _latestBodyState.headHeightMeters + posVec.y,

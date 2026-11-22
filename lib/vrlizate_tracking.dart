@@ -32,6 +32,7 @@ export 'beacon/vr_fiducial_tag_codec.dart';
 export 'beacon/vr_private_lan_loopback_relay.dart';
 export 'beacon/vr_tri_node_depth_solver.dart';
 export 'session/vr_device_profiler.dart';
+export 'session/vr_dual_device_hand_comparator.dart';
 export 'session/vr_joystick_mini_frame_painter.dart';
 export 'session/vr_marker_orientation_resolver.dart';
 export 'session/vr_passthrough_camera_feed.dart';
