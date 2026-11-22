@@ -508,11 +508,11 @@ class VrSpatialTrackingService extends ChangeNotifier
     if (value) {
       // Ensure 21-pt hand tracking is awake whenever the user turns Air Paint ON.
       _userDisabledHandLandmarker = false;
-      _syncHandLandmarkerState();
     } else {
       _airPaintStrokeOpen = false;
       _airPaintPinchLatched = false;
     }
+    _syncHandLandmarkerState();
     _notifyListenersSafe();
   }
 
