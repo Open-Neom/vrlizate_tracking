@@ -10,7 +10,8 @@ import 'package:vrlizate/vrlizate.dart'
         KabschHorizonAligner,
         MultiViewDltTriangulator,
         RollingMedianBoneEstimator,
-        VrAnthropometricSegmentRatios;
+        VrAnthropometricSegmentRatios,
+        VrPinchFinger;
 
 import '../session/vr_visual_marker_pose.dart';
 import 'vr_desktop_beacon_models.dart';
@@ -166,6 +167,8 @@ class VrTriNodeDepthSolver {
   bool _rightRaised = false;
   double _leftPinch = 0.0;
   double _rightPinch = 0.0;
+  VrPinchFinger _leftPinchFinger = VrPinchFinger.indexFinger;
+  VrPinchFinger _rightPinchFinger = VrPinchFinger.indexFinger;
   int _waveOscillations = 0;
   int _lastWaveSign = 0;
   int _lastWaveFlipUs = 0;
@@ -715,7 +718,11 @@ class VrTriNodeDepthSolver {
       required VrDesktopKeypoint2D? wrist,
       required VrDesktopKeypoint2D? elbow,
       required VrDesktopKeypoint2D? indexTip,
+      required VrDesktopKeypoint2D? middleTip,
+      required VrDesktopKeypoint2D? ringTip,
+      required VrDesktopKeypoint2D? pinkyTip,
       required VrDesktopKeypoint2D? thumbTip,
+      required Map<VrPinchFinger, double> nativePinchStrengths,
       required double? palmSpanNorm,
       required int? extendedFingers,
       required bool mirrored,
@@ -933,22 +940,54 @@ class VrTriNodeDepthSolver {
           : (shoulderYNorm - 0.02);
       final raised = wv <= raiseThresholdV || localRel.y >= -0.06;
 
-      // Pinch strength from 2D thumbTip <-> indexTip proximity normalized by depth
+      // 4-finger Pinch strength: prefer native Apple Vision normalized
+      // pinchStrengths when provided, otherwise compute from 2D thumbTip <->
+      // (index/middle/ring/pinky) tip proximity normalized by metric depth.
       var pinch = isRight ? _rightPinch * 0.6 : _leftPinch * 0.6;
-      if (indexTip != null &&
-          indexTip.isValid &&
-          thumbTip != null &&
-          thumbTip.isValid) {
-        final iUv = undistortUserUv(indexTip, mirrored: mirrored);
+      var activeFinger = isRight ? _rightPinchFinger : _leftPinchFinger;
+      if (nativePinchStrengths.isNotEmpty) {
+        var bestStrength = 0.0;
+        var bestFinger = VrPinchFinger.indexFinger;
+        for (final entry in nativePinchStrengths.entries) {
+          if (entry.value > bestStrength) {
+            bestStrength = entry.value;
+            bestFinger = entry.key;
+          }
+        }
+        pinch = bestStrength.clamp(0.0, 1.0);
+        if (pinch >= 0.25) activeFinger = bestFinger;
+      } else if (thumbTip != null && thumbTip.isValid) {
         final tUv = undistortUserUv(thumbTip, mirrored: mirrored);
-        final dx = (iUv.u - tUv.u) * handZFromDesk / focalNormX;
-        final dy =
-            ((iUv.v - tUv.v) / webcamAspect) * handZFromDesk / focalNormX;
-        final tipDistMeters = math.sqrt(dx * dx + dy * dy);
-        // <= 2.4 cm = full pinch (1.0), >= 7.5 cm = open hand (0.0)
-        pinch = ((0.075 - tipDistMeters) / (0.075 - 0.024)).clamp(0.0, 1.0);
-        if (extendedFingers != null && extendedFingers >= 4 && pinch < 0.45) {
-          pinch *= 0.5;
+        final fingerTips = <(VrPinchFinger, VrDesktopKeypoint2D?)>[
+          (VrPinchFinger.indexFinger, indexTip),
+          (VrPinchFinger.middleFinger, middleTip),
+          (VrPinchFinger.ringFinger, ringTip),
+          (VrPinchFinger.pinkyFinger, pinkyTip),
+        ];
+        var bestStrength = 0.0;
+        var bestFinger = VrPinchFinger.indexFinger;
+        var evaluatedAny = false;
+        for (final (finger, tip) in fingerTips) {
+          if (tip == null || !tip.isValid) continue;
+          evaluatedAny = true;
+          final fUv = undistortUserUv(tip, mirrored: mirrored);
+          final dx = (fUv.u - tUv.u) * handZFromDesk / focalNormX;
+          final dy =
+              ((fUv.v - tUv.v) / webcamAspect) * handZFromDesk / focalNormX;
+          final tipDistMeters = math.sqrt(dx * dx + dy * dy);
+          // <= 2.4 cm = full pinch (1.0), >= 7.5 cm = open hand (0.0)
+          var s = ((0.075 - tipDistMeters) / (0.075 - 0.024)).clamp(0.0, 1.0);
+          if (extendedFingers != null && extendedFingers >= 4 && s < 0.45) {
+            s *= 0.5;
+          }
+          if (s > bestStrength) {
+            bestStrength = s;
+            bestFinger = finger;
+          }
+        }
+        if (evaluatedAny) {
+          pinch = bestStrength;
+          if (pinch >= 0.25) activeFinger = bestFinger;
         }
       }
 
@@ -996,10 +1035,12 @@ class VrTriNodeDepthSolver {
         _rightConfidence = (baseWristConf + confBoost).clamp(0.0, 1.0);
         _rightRaised = raised;
         _rightPinch = pinch;
+        _rightPinchFinger = activeFinger;
       } else {
         _leftConfidence = (baseWristConf + confBoost).clamp(0.0, 1.0);
         _leftRaised = raised;
         _leftPinch = pinch;
+        _leftPinchFinger = activeFinger;
       }
     }
 
@@ -1011,7 +1052,12 @@ class VrTriNodeDepthSolver {
         wrist: vision?.leftWrist,
         elbow: vision?.leftElbow,
         indexTip: vision?.leftIndexTip,
+        middleTip: vision?.leftMiddleTip,
+        ringTip: vision?.leftRingTip,
+        pinkyTip: vision?.leftPinkyTip,
         thumbTip: vision?.leftThumbTip,
+        nativePinchStrengths:
+            vision?.leftPinchStrengths ?? const <VrPinchFinger, double>{},
         palmSpanNorm: vision?.leftPalmSpanNorm,
         extendedFingers: vision?.leftExtendedFingers,
         mirrored: mirrored,
@@ -1022,7 +1068,12 @@ class VrTriNodeDepthSolver {
         wrist: vision?.rightWrist,
         elbow: vision?.rightElbow,
         indexTip: vision?.rightIndexTip,
+        middleTip: vision?.rightMiddleTip,
+        ringTip: vision?.rightRingTip,
+        pinkyTip: vision?.rightPinkyTip,
         thumbTip: vision?.rightThumbTip,
+        nativePinchStrengths:
+            vision?.rightPinchStrengths ?? const <VrPinchFinger, double>{},
         palmSpanNorm: vision?.rightPalmSpanNorm,
         extendedFingers: vision?.rightExtendedFingers,
         mirrored: mirrored,
@@ -1172,6 +1223,8 @@ class VrTriNodeDepthSolver {
       rightHandRaised: _rightRaised,
       leftPinchStrength: _leftPinch,
       rightPinchStrength: _rightPinch,
+      leftActivePinchFinger: _leftPinchFinger,
+      rightActivePinchFinger: _rightPinchFinger,
       gesture: gesture,
       confidence: overallConfidence,
       activeModalitiesMask: effectiveModalitiesMask,

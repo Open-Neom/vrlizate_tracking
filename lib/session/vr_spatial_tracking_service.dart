@@ -763,28 +763,24 @@ class VrSpatialTrackingService extends ChangeNotifier
   @override
   VrTrackedHandsSnapshot? sampleTrackedHands() {
     if (_disposed) return null;
+
+    // 1. Feed live Desktop Estación Faro (C_PC) 3D hands cooperatively into the
+    //    Tri-Camera Fusion Engine instead of blocking Visor (C1) & Joystick (C3).
     if (beaconClient.isConnected) {
       final beaconHands = beaconClient
           .predictLatestSolution()
           ?.toTrackedHandsSnapshot();
-      if (beaconHands != null && beaconHands.hasTrackedHand) {
-        final tagged = VrTrackedHandsSnapshot(
-          left: beaconHands.left,
-          right: beaconHands.right,
-          timestampMicros: beaconHands.timestampMicros,
-          sourceLabel: beaconHands.sourceLabel,
-          airPaintActive: _airPaintEnabled,
-        );
-        _recordAirPaintFromHands(tagged);
-        return tagged;
-      }
-      // When Desktop Estación Faro is actively tracking, do not spawn 2D
-      // skin-color heuristic hands while the user's hands rest below the desk.
-      if (!_simulationActive) return null;
+      dualHandFusion.updateDesktopBeaconHands(
+        beaconHands,
+        timestampMicros: _nowUs,
+      );
+    } else {
+      dualHandFusion.updateDesktopBeaconHands(null, timestampMicros: _nowUs);
     }
 
-    // Live Dual-Device 2D Hand Fusion (Visor Fisheye/Standard + 2D Joystick
-    // camera comparison with OneEuro smoothing and Left+Right hand tracking).
+    // 2. Live Tri-Camera Hand & 4-Finger Pinch Fusion (Visor C1 + Joystick C3
+    //    + Desktop Faro C_PC) with outlier rejection, online alignment,
+    //    anti-occlusion pinch voting, and zero-cut 360° handoff.
     final extPinch =
         _latestEMudraState.activeMudra == VrCanonicalEMudra.gyanConfirm
         ? 0.90
@@ -803,6 +799,14 @@ class VrSpatialTrackingService extends ChangeNotifier
       );
       _recordAirPaintFromHands(tagged);
       return tagged;
+    }
+
+    // When Desktop Estación Faro is actively connected and no ML camera sees
+    // hands, do not fabricate coarse legacy skin-blob heuristics.
+    if (beaconClient.isConnected && !_simulationActive) {
+      _airPaintPinchLatched = false;
+      recordAirPaintSample(null, drawing: false);
+      return null;
     }
 
     // Legacy fallback for simulated / streak-confirmed single-hand heuristics.
@@ -887,11 +891,16 @@ class VrSpatialTrackingService extends ChangeNotifier
   /// - `true` (`66 ms` / `15 Hz`) when turned away from PC or in standalone mode.
   bool get shouldRunVisorImageStream {
     if (!visualTracking.hasAnalysisWork) return false;
+    final withinOpticalZoom =
+        _currentCameraZoomRatio <=
+        VrTriCameraSensingSchedule.maxHandSensingZoomRatio;
+    if (!withinOpticalZoom) return false;
+    // Keep the fast GPU 21-pt hand camera cooperative alongside Desktop Faro
+    // so Tri-Camera fusion & anti-occlusion 4-finger Pinch work seamlessly.
+    if (visualTracking.handDetectionEnabled) return true;
     final activeQrCalibration =
         visualTracking.markerDetectionEnabled && visualTracking.marker != null;
-    if (activeQrCalibration &&
-        _currentCameraZoomRatio <=
-            VrTriCameraSensingSchedule.maxHandSensingZoomRatio) {
+    if (activeQrCalibration) {
       return true;
     }
     return activeSensingSchedule.runVisorCvStream;
@@ -1755,6 +1764,16 @@ class VrSpatialTrackingService extends ChangeNotifier
     double? handU,
     double? handV,
     double? handConfidence,
+    double? rightHandDepthMeters,
+    double? rightHandPinchStrength,
+    String? rightHandPinchFinger,
+    double? leftHandU,
+    double? leftHandV,
+    double? leftHandConfidence,
+    double? leftHandDepthMeters,
+    double? leftHandPinchStrength,
+    String? leftHandPinchFinger,
+    String? handTrackingSource,
     double? visorU,
     double? visorV,
     double? visorWidth,
@@ -1763,13 +1782,15 @@ class VrSpatialTrackingService extends ChangeNotifier
   }) {
     if (_disposed || !_foreground) return;
     // HUD/control changes are cheap and immediate. Heavy sensing is capped at
-    // 5 Hz independently of game input and deduplicates retained mini frames.
+    // 5 Hz for legacy heuristics, or 20 Hz when Joystick streams 21-pt ML hands.
     spaceMapper.applyControllerPassthroughMix(
       _visorCameraPreviewEnabled ? _passthroughMix : 0,
     );
     if (_simulationActive) return;
     final now = _nowUs;
-    if (now - _lastLiveFusionUs < 200000) {
+    final isMl21HandStream = handTrackingSource == 'mediapipe_21';
+    final minFusionIntervalUs = isMl21HandStream ? 45000 : 200000;
+    if (now - _lastLiveFusionUs < minFusionIntervalUs) {
       _liveFusionDropped++;
       return;
     }
@@ -1836,11 +1857,47 @@ class VrSpatialTrackingService extends ChangeNotifier
         handU.isFinite &&
         handV != null &&
         handV.isFinite;
-    _joystickHandConfidence = handValid ? handConfidence.clamp(0.0, .35) : 0;
+    final leftHandValid =
+        leftHandConfidence != null &&
+        leftHandConfidence.isFinite &&
+        leftHandConfidence > 0 &&
+        leftHandU != null &&
+        leftHandU.isFinite &&
+        leftHandV != null &&
+        leftHandV.isFinite;
+    _joystickHandConfidence = handValid
+        ? handConfidence.clamp(0.0, isMl21HandStream ? 1.0 : .35)
+        : 0;
     _joystickHandStreak = (_joystickHandConfidence >= 0.28)
         ? (_joystickHandStreak + 1).clamp(0, 30)
         : 0;
-    if (handValid) {
+    if (isMl21HandStream) {
+      if (handValid) {
+        _joystickHandUv = vm.Vector2(
+          handU.clamp(0.0, 1.0),
+          handV.clamp(0.0, 1.0),
+        );
+      }
+      dualHandFusion.updateJoystickLandmarkedHands(
+        timestampMicros: now,
+        cameraRole: _joystickActiveCameraRole,
+        rightUv: handValid ? _joystickHandUv : null,
+        rightConfidence: handValid ? handConfidence.clamp(0.0, 1.0) : 0.0,
+        rightDepthMeters: rightHandDepthMeters,
+        rightPinchStrength: (rightHandPinchStrength ?? 0.0).clamp(0.0, 1.0),
+        rightPinchFinger: rightHandPinchFinger,
+        leftUv: leftHandValid
+            ? vm.Vector2(leftHandU.clamp(0.0, 1.0), leftHandV.clamp(0.0, 1.0))
+            : null,
+        leftConfidence: leftHandValid
+            ? leftHandConfidence.clamp(0.0, 1.0)
+            : 0.0,
+        leftDepthMeters: leftHandDepthMeters,
+        leftPinchStrength: (leftHandPinchStrength ?? 0.0).clamp(0.0, 1.0),
+        leftPinchFinger: leftHandPinchFinger,
+        acousticRangeMeters: rangeMeters,
+      );
+    } else if (handValid) {
       _joystickHandUv = vm.Vector2(
         handU.clamp(0.0, 1.0),
         handV.clamp(0.0, 1.0),

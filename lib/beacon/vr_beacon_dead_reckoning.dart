@@ -175,6 +175,8 @@ class VrBeaconDeadReckoningGate {
         candidate.facialExpression != last.facialExpression ||
         candidate.leftHandRaised != last.leftHandRaised ||
         candidate.rightHandRaised != last.rightHandRaised ||
+        candidate.leftActivePinchFinger != last.leftActivePinchFinger ||
+        candidate.rightActivePinchFinger != last.rightActivePinchFinger ||
         candidate.visorFiducialLocked != last.visorFiducialLocked ||
         candidate.joystickFiducialLocked != last.joystickFiducialLocked ||
         candidate.activeModalitiesMask != last.activeModalitiesMask ||
@@ -335,6 +337,8 @@ class VrBeaconDeadReckoningGate {
       rightHandRaised: base.rightHandRaised,
       leftPinchStrength: base.leftPinchStrength,
       rightPinchStrength: base.rightPinchStrength,
+      leftActivePinchFinger: base.leftActivePinchFinger,
+      rightActivePinchFinger: base.rightActivePinchFinger,
       gesture: base.gesture,
       confidence: base.confidence,
       activeModalitiesMask: base.activeModalitiesMask,

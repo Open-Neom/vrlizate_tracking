@@ -214,8 +214,16 @@ class VrDesktopVisionFrame {
     this.rightWrist,
     this.leftIndexTip,
     this.leftThumbTip,
+    this.leftMiddleTip,
+    this.leftRingTip,
+    this.leftPinkyTip,
     this.rightIndexTip,
     this.rightThumbTip,
+    this.rightMiddleTip,
+    this.rightRingTip,
+    this.rightPinkyTip,
+    this.leftPinchStrengths = const <VrPinchFinger, double>{},
+    this.rightPinchStrengths = const <VrPinchFinger, double>{},
     this.leftPalmSpanNorm,
     this.rightPalmSpanNorm,
     this.leftExtendedFingers,
@@ -253,8 +261,16 @@ class VrDesktopVisionFrame {
   final VrDesktopKeypoint2D? rightWrist;
   final VrDesktopKeypoint2D? leftIndexTip;
   final VrDesktopKeypoint2D? leftThumbTip;
+  final VrDesktopKeypoint2D? leftMiddleTip;
+  final VrDesktopKeypoint2D? leftRingTip;
+  final VrDesktopKeypoint2D? leftPinkyTip;
   final VrDesktopKeypoint2D? rightIndexTip;
   final VrDesktopKeypoint2D? rightThumbTip;
+  final VrDesktopKeypoint2D? rightMiddleTip;
+  final VrDesktopKeypoint2D? rightRingTip;
+  final VrDesktopKeypoint2D? rightPinkyTip;
+  final Map<VrPinchFinger, double> leftPinchStrengths;
+  final Map<VrPinchFinger, double> rightPinchStrengths;
   final double? leftPalmSpanNorm;
   final double? rightPalmSpanNorm;
   final int? leftExtendedFingers;
@@ -306,6 +322,20 @@ class VrDesktopVisionFrame {
         if (obs != null && obs.isValid) parsedTags.add(obs);
       }
     }
+    Map<VrPinchFinger, double> parsePinchMap(Object? raw) {
+      if (raw is! Map) return const <VrPinchFinger, double>{};
+      final out = <VrPinchFinger, double>{};
+      void read(String key, VrPinchFinger finger) {
+        final v = (raw[key] as num?)?.toDouble();
+        if (v != null && v.isFinite) out[finger] = v.clamp(0.0, 1.0);
+      }
+      read('index', VrPinchFinger.indexFinger);
+      read('middle', VrPinchFinger.middleFinger);
+      read('ring', VrPinchFinger.ringFinger);
+      read('pinky', VrPinchFinger.pinkyFinger);
+      return Map<VrPinchFinger, double>.unmodifiable(out);
+    }
+
     return VrDesktopVisionFrame(
       timestampMicros: ts,
       mirrored: map['mirrored'] == true,
@@ -330,8 +360,16 @@ class VrDesktopVisionFrame {
       rightWrist: VrDesktopKeypoint2D.fromMap(map['rightWrist']),
       leftIndexTip: VrDesktopKeypoint2D.fromMap(map['leftIndexTip']),
       leftThumbTip: VrDesktopKeypoint2D.fromMap(map['leftThumbTip']),
+      leftMiddleTip: VrDesktopKeypoint2D.fromMap(map['leftMiddleTip']),
+      leftRingTip: VrDesktopKeypoint2D.fromMap(map['leftRingTip']),
+      leftPinkyTip: VrDesktopKeypoint2D.fromMap(map['leftPinkyTip']),
       rightIndexTip: VrDesktopKeypoint2D.fromMap(map['rightIndexTip']),
       rightThumbTip: VrDesktopKeypoint2D.fromMap(map['rightThumbTip']),
+      rightMiddleTip: VrDesktopKeypoint2D.fromMap(map['rightMiddleTip']),
+      rightRingTip: VrDesktopKeypoint2D.fromMap(map['rightRingTip']),
+      rightPinkyTip: VrDesktopKeypoint2D.fromMap(map['rightPinkyTip']),
+      leftPinchStrengths: parsePinchMap(map['leftPinchStrengths']),
+      rightPinchStrengths: parsePinchMap(map['rightPinchStrengths']),
       leftPalmSpanNorm: (map['leftPalmSpan'] as num?)?.toDouble(),
       rightPalmSpanNorm: (map['rightPalmSpan'] as num?)?.toDouble(),
       leftExtendedFingers: (map['leftExtendedFingers'] as num?)?.toInt(),
@@ -547,6 +585,8 @@ class VrTriNodeDepthSolution {
     required this.rightHandRaised,
     required this.leftPinchStrength,
     required this.rightPinchStrength,
+    this.leftActivePinchFinger = VrPinchFinger.indexFinger,
+    this.rightActivePinchFinger = VrPinchFinger.indexFinger,
     required this.gesture,
     required this.confidence,
     this.activeModalitiesMask = 0,
@@ -604,6 +644,8 @@ class VrTriNodeDepthSolution {
   final bool rightHandRaised;
   final double leftPinchStrength;
   final double rightPinchStrength;
+  final VrPinchFinger leftActivePinchFinger;
+  final VrPinchFinger rightActivePinchFinger;
   final VrBeaconHandGesture gesture;
   final double confidence;
   final int activeModalitiesMask;
@@ -634,19 +676,39 @@ class VrTriNodeDepthSolution {
     left: leftHandConfidence >= 0.25
         ? VrTrackedHandSample(
             headRelativeMeters: _leftHandRelHead,
+            pinchTipHeadRelativeMeters: _leftHandRelHead,
+            palmDepthMeters: (-_leftHandRelHead.z).abs(),
             velocityMetersPerSec: _leftHandVelocity,
             confidence: leftHandConfidence,
             raised: leftHandRaised,
             pinchStrength: leftPinchStrength,
+            activePinchFinger: leftPinchStrength >= 0.25
+                ? leftActivePinchFinger
+                : null,
+            fingerPinchStrengths: leftPinchStrength >= 0.15
+                ? <VrPinchFinger, double>{
+                    leftActivePinchFinger: leftPinchStrength,
+                  }
+                : const <VrPinchFinger, double>{},
           )
         : null,
     right: rightHandConfidence >= 0.25
         ? VrTrackedHandSample(
             headRelativeMeters: _rightHandRelHead,
+            pinchTipHeadRelativeMeters: _rightHandRelHead,
+            palmDepthMeters: (-_rightHandRelHead.z).abs(),
             velocityMetersPerSec: _rightHandVelocity,
             confidence: rightHandConfidence,
             raised: rightHandRaised,
             pinchStrength: rightPinchStrength,
+            activePinchFinger: rightPinchStrength >= 0.25
+                ? rightActivePinchFinger
+                : null,
+            fingerPinchStrengths: rightPinchStrength >= 0.15
+                ? <VrPinchFinger, double>{
+                    rightActivePinchFinger: rightPinchStrength,
+                  }
+                : const <VrPinchFinger, double>{},
           )
         : null,
   );

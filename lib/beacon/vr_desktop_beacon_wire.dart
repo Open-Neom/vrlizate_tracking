@@ -4,7 +4,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 import 'package:vrlizate/vrlizate.dart'
-    show VrCompactGamepadCodec, VrCompactGamepadFrame;
+    show VrCompactGamepadCodec, VrCompactGamepadFrame, VrPinchFinger;
 
 import 'vr_desktop_beacon_models.dart';
 
@@ -436,6 +436,9 @@ abstract final class VrDesktopBeaconWire {
     if (solution.rightHandRaised) flags |= 1 << 1;
     if (solution.visorFiducialLocked) flags |= 1 << 2;
     if (solution.joystickFiducialLocked) flags |= 1 << 3;
+    // Bits 4..5 = left active pinch finger (0..3), bits 6..7 = right (0..3).
+    flags |= (solution.leftActivePinchFinger.index & 0x03) << 4;
+    flags |= (solution.rightActivePinchFinger.index & 0x03) << 6;
     packet[5] = flags;
     packet[6] = solution.gesture.index.clamp(0, 255);
     packet[7] = solution.activeModalitiesMask & 0xFF;
@@ -549,6 +552,10 @@ abstract final class VrDesktopBeaconWire {
       rightHandConfidence: _dequantizeUnit(datagram[117]),
       leftPinchStrength: _dequantizeUnit(datagram[118]),
       rightPinchStrength: _dequantizeUnit(datagram[119]),
+      leftActivePinchFinger:
+          VrPinchFinger.values[(flags >> 4) & 0x03],
+      rightActivePinchFinger:
+          VrPinchFinger.values[(flags >> 6) & 0x03],
       confidence: _dequantizeUnit(datagram[120]),
       leftHandRaised: (flags & (1 << 0)) != 0,
       rightHandRaised: (flags & (1 << 1)) != 0,
