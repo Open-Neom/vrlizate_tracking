@@ -29,6 +29,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
   late final int Function() _nowUs;
   final _bodyGate = VrBodyPoseGate();
   final _budget = VrVisionInferenceBudget();
+  final _handBudget = VrVisionInferenceBudget.handTracking();
   final _calibrator = VrPlanarCameraCalibrator();
   final _orientationResolver = VrMarkerOrientationResolver();
   bool _orientationVerified = false;
@@ -75,9 +76,16 @@ class VrVisualTrackingSession extends ChangeNotifier {
       _enabled && _handDetectionEnabled && (_nowUs() - _lastHandsUs < 750000)
       ? _detectedHands
       : const <VrHandLandmarks21>[];
+  bool get _isDedicatedHandMode =>
+      _handDetectionEnabled &&
+      !_bodyDetectionEnabled &&
+      !(_markerDetectionEnabled && _marker != null);
+  VrVisionInferenceBudget get _activeBudget =>
+      _isDedicatedHandMode ? _handBudget : _budget;
+
   int get acceptedBodyProposals => _bodyAccepted;
   int get rejectedBodyProposals => _bodyRejected;
-  double get analysisMaxHz => _budget.effectiveMaxHz;
+  double get analysisMaxHz => _activeBudget.effectiveMaxHz;
   Map<dynamic, dynamic>? get bodyResult =>
       _enabled &&
           _bodyDetectionEnabled &&
@@ -134,6 +142,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
     _bodyResult = null;
     _bodyGate.reset();
     _budget.reset();
+    _handBudget.reset();
     _epoch++;
     _client.cancelPendingResults();
     _setProcessingEnabled(
@@ -154,6 +163,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
       _lastHandsUs = -2000000;
     }
     _budget.reset();
+    _handBudget.reset();
     _epoch++;
     _client.cancelPendingResults();
     _setProcessingEnabled(
@@ -239,6 +249,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
     _client.cancelPendingResults();
     _bodyGate.reset();
     _budget.reset();
+    _handBudget.reset();
     _thermalRetryUs = 0;
     _pose = null;
     _corners = null;
@@ -277,7 +288,8 @@ class VrVisualTrackingSession extends ChangeNotifier {
       invalidateStream('Geometría nueva; requiere calibración');
       _signature = signature;
     }
-    if (!_budget.tryStart(now)) {
+    final budget = _activeBudget;
+    if (!budget.tryStart(now)) {
       _dropped++;
       return;
     }
@@ -301,7 +313,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
           sampledAtUs: now,
         );
       } finally {
-        _budget.recordCompletion(
+        budget.recordCompletion(
           startedUs: now,
           finishedUs: _nowUs(),
           confirmedBody:

@@ -175,11 +175,25 @@ class VrDualDeviceHandFusionEngine {
   final int freshnessMicros;
   VrCameraFovProfile _visorProfile;
 
-  final OneEuroFilter _leftFilter = OneEuroFilter(minCutoff: 1.4, beta: 0.04);
-  final OneEuroFilter _rightFilter = OneEuroFilter(minCutoff: 1.4, beta: 0.04);
+  final OneEuroFilter _leftFilter = OneEuroFilter(minCutoff: 3.4, beta: 0.18);
+  final OneEuroFilter _rightFilter = OneEuroFilter(minCutoff: 3.4, beta: 0.18);
+  final OneEuroFilter _leftPinchTipFilter = OneEuroFilter(
+    minCutoff: 3.8,
+    beta: 0.22,
+  );
+  final OneEuroFilter _rightPinchTipFilter = OneEuroFilter(
+    minCutoff: 3.8,
+    beta: 0.22,
+  );
 
   vm.Vector3? _visorLeftRaw;
   vm.Vector3? _visorRightRaw;
+  vm.Vector3? _visorLeftPinchTipRaw;
+  vm.Vector3? _visorRightPinchTipRaw;
+  double _visorLeftDepthMeters = 0.52;
+  double _visorRightDepthMeters = 0.52;
+  bool _hasLeftDepth = false;
+  bool _hasRightDepth = false;
   double _visorLeftConf = 0.0;
   double _visorRightConf = 0.0;
   double _visorLeftPinch = 0.0;
@@ -213,21 +227,43 @@ class VrDualDeviceHandFusionEngine {
     _visorProfile = VrCameraFovProfile.fromCameraDevices(devices);
   }
 
+  /// Estimates real metric distance (`Z`, meters) from the Visor camera to a
+  /// tracked 21-point hand using anatomical palm span (`wrist(0) <-> middleMCP(9)`
+  /// ≈ `0.088 m`) and the verified camera horizontal FOV, optionally fused with
+  /// ARCore hardware depth when present.
+  double _estimatePalmDepthMeters(
+    VrHandLandmarks21 hand,
+    double? measuredDepthMeters,
+  ) {
+    final wrist = hand.landmarks[0];
+    final middleMcp = hand.landmarks[9];
+    final dx = middleMcp.x - wrist.x;
+    final dy = middleMcp.y - wrist.y;
+    final palmNorm = math.sqrt(dx * dx + dy * dy).clamp(0.045, 0.65);
+    final hfovRad = (_visorProfile.horizontalFovDeg * math.pi / 180.0).clamp(
+      0.60,
+      2.50,
+    );
+    final fNorm = 0.5 / math.tan(hfovRad * 0.5);
+    final palmEst = (0.088 * fNorm / palmNorm).clamp(0.24, 1.35);
+    if (measuredDepthMeters != null &&
+        measuredDepthMeters.isFinite &&
+        measuredDepthMeters >= 0.25 &&
+        measuredDepthMeters <= 1.35) {
+      return (measuredDepthMeters * 0.65 + palmEst * 0.35).clamp(0.24, 1.35);
+    }
+    return palmEst;
+  }
+
   /// Records native 21-point MediaPipe `HandLandmarker` hands from the Visor
-  /// camera, computing scale-invariant 4-finger pinch strengths and full
-  /// landmark skeletons for Pinch Tap, Pinch Drag, and Wordsphere PinchType.
+  /// camera, computing scale-invariant 4-finger pinch strengths, live metric
+  /// palm-span depth (`Z`), exact 3D pinch-tip coordinates, and full landmark
+  /// skeletons for Pinch Tap, 3D Pinch-Grab, Air Paint, and Wordsphere PinchType.
   void updateVisorLandmarkedHands({
     required int timestampMicros,
     required List<VrHandLandmarks21> hands,
     double? measuredDepthMeters,
   }) {
-    final depth = (measuredDepthMeters != null &&
-            measuredDepthMeters.isFinite &&
-            measuredDepthMeters >= 0.25 &&
-            measuredDepthMeters <= 1.35)
-        ? measuredDepthMeters
-        : (_visorProfile.hasUltraWideFisheye ? 0.48 : 0.56);
-
     _lastVisorUs = timestampMicros;
     _lastMediaPipeHandsUs = timestampMicros;
 
@@ -242,11 +278,23 @@ class VrDualDeviceHandFusionEngine {
     }
 
     if (left != null) {
+      final rawDepth = _estimatePalmDepthMeters(left, measuredDepthMeters);
+      _visorLeftDepthMeters = _hasLeftDepth
+          ? (_visorLeftDepthMeters * 0.55 + rawDepth * 0.45)
+          : rawDepth;
+      _hasLeftDepth = true;
       final uv = left.palmCenterUv;
       _visorLeftRaw = _visorProfile.projectUvToHeadRelativeMeters(
         uv.x,
         uv.y,
-        depthMeters: depth,
+        depthMeters: _visorLeftDepthMeters,
+      );
+      final thumbTip = left.landmarks[4];
+      final indexTip = left.landmarks[8];
+      _visorLeftPinchTipRaw = _visorProfile.projectUvToHeadRelativeMeters(
+        (thumbTip.x + indexTip.x) * 0.5,
+        (thumbTip.y + indexTip.y) * 0.5,
+        depthMeters: _visorLeftDepthMeters,
       );
       _visorLeftConf = left.confidence.clamp(0.35, 1.0);
       _visorLeftFingerStrengths = left.allPinchStrengths;
@@ -255,6 +303,8 @@ class VrDualDeviceHandFusionEngine {
       _visorLeftLandmarks21 = left.landmarks;
     } else {
       _visorLeftRaw = null;
+      _visorLeftPinchTipRaw = null;
+      _hasLeftDepth = false;
       _visorLeftConf = 0.0;
       _visorLeftPinch = 0.0;
       _visorLeftActiveFinger = null;
@@ -263,11 +313,23 @@ class VrDualDeviceHandFusionEngine {
     }
 
     if (right != null) {
+      final rawDepth = _estimatePalmDepthMeters(right, measuredDepthMeters);
+      _visorRightDepthMeters = _hasRightDepth
+          ? (_visorRightDepthMeters * 0.55 + rawDepth * 0.45)
+          : rawDepth;
+      _hasRightDepth = true;
       final uv = right.palmCenterUv;
       _visorRightRaw = _visorProfile.projectUvToHeadRelativeMeters(
         uv.x,
         uv.y,
-        depthMeters: depth,
+        depthMeters: _visorRightDepthMeters,
+      );
+      final thumbTip = right.landmarks[4];
+      final indexTip = right.landmarks[8];
+      _visorRightPinchTipRaw = _visorProfile.projectUvToHeadRelativeMeters(
+        (thumbTip.x + indexTip.x) * 0.5,
+        (thumbTip.y + indexTip.y) * 0.5,
+        depthMeters: _visorRightDepthMeters,
       );
       _visorRightConf = right.confidence.clamp(0.35, 1.0);
       _visorRightFingerStrengths = right.allPinchStrengths;
@@ -276,6 +338,8 @@ class VrDualDeviceHandFusionEngine {
       _visorRightLandmarks21 = right.landmarks;
     } else {
       _visorRightRaw = null;
+      _visorRightPinchTipRaw = null;
+      _hasRightDepth = false;
       _visorRightConf = 0.0;
       _visorRightPinch = 0.0;
       _visorRightActiveFinger = null;
@@ -491,11 +555,19 @@ class VrDualDeviceHandFusionEngine {
     final effectiveSourceLabel = mpActive
         ? '$sourceLabel · 21 pts MediaPipe'
         : sourceLabel;
+    final leftPinchTip = visorFresh && _visorLeftPinchTipRaw != null
+        ? _leftPinchTipFilter.filter(_visorLeftPinchTipRaw!, nowTime)
+        : fusedLeft;
+    final rightPinchTip = visorFresh && _visorRightPinchTipRaw != null
+        ? _rightPinchTipFilter.filter(_visorRightPinchTipRaw!, nowTime)
+        : fusedRight;
     return VrTrackedHandsSnapshot(
       left: fusedLeft == null
           ? null
           : VrTrackedHandSample(
               headRelativeMeters: fusedLeft,
+              pinchTipHeadRelativeMeters: leftPinchTip,
+              palmDepthMeters: (-fusedLeft.z).abs(),
               confidence: leftConf,
               raised: fusedLeft.y > -0.22,
               pinchStrength: _visorLeftPinch,
@@ -507,6 +579,8 @@ class VrDualDeviceHandFusionEngine {
           ? null
           : VrTrackedHandSample(
               headRelativeMeters: fusedRight,
+              pinchTipHeadRelativeMeters: rightPinchTip,
+              palmDepthMeters: (-fusedRight.z).abs(),
               confidence: rightConf,
               raised: fusedRight.y > -0.22,
               pinchStrength: effectiveRightPinch,
@@ -522,8 +596,16 @@ class VrDualDeviceHandFusionEngine {
   void reset() {
     _leftFilter.reset();
     _rightFilter.reset();
+    _leftPinchTipFilter.reset();
+    _rightPinchTipFilter.reset();
     _visorLeftRaw = null;
     _visorRightRaw = null;
+    _visorLeftPinchTipRaw = null;
+    _visorRightPinchTipRaw = null;
+    _hasLeftDepth = false;
+    _hasRightDepth = false;
+    _visorLeftDepthMeters = 0.52;
+    _visorRightDepthMeters = 0.52;
     _joystickHandRaw = null;
     _visorLeftConf = 0.0;
     _visorRightConf = 0.0;

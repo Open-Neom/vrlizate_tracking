@@ -466,13 +466,22 @@ class VrPassthroughCameraSession extends ChangeNotifier
   }
 
   bool _lastAnalysisEnabled = false;
+  bool _lastHandsFastPath = false;
   void _onAnalysisSettingsChanged() {
     final desired =
         !_disposed &&
         _foreground &&
         _desiredLens != null &&
         _analysisServices.any((s) => s.shouldRunVisorImageStream);
-    if (desired != _lastAnalysisEnabled) unawaited(_reconcile());
+    final handsFastPath = _analysisServices.any(
+      (s) =>
+          s.visualTracking.handDetectionEnabled &&
+          !s.visualTracking.bodyDetectionEnabled &&
+          !s.visualTracking.markerDetectionEnabled,
+    );
+    if (desired != _lastAnalysisEnabled || handsFastPath != _lastHandsFastPath) {
+      unawaited(_reconcile());
+    }
   }
 
   Future<void> _syncImageAnalysis() async {
@@ -481,8 +490,17 @@ class VrPassthroughCameraSession extends ChangeNotifier
     final enabled =
         _foreground &&
         _analysisServices.any((s) => s.shouldRunVisorImageStream);
+    final handsFastPath = _analysisServices.any(
+      (s) =>
+          s.visualTracking.handDetectionEnabled &&
+          !s.visualTracking.bodyDetectionEnabled &&
+          !s.visualTracking.markerDetectionEnabled,
+    );
     _lastAnalysisEnabled = enabled;
-    const activeIntervalMs = 66; // ~15 Hz low-latency ROI (4.5x faster than legacy 300 ms)
+    _lastHandsFastPath = handsFastPath;
+    // 33 ms (~30 Hz) for dedicated lightweight 21-pt MediaPipe VIDEO hand tracking,
+    // 66 ms (~15 Hz) when heavy ML Kit Pose/QR pipelines are active.
+    final activeIntervalMs = handsFastPath ? 33 : 66;
     try {
       if (enabled && !camera.value.isStreamingImages) {
         final bounded = await VrCameraAnalysisBudget.configure(

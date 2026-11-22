@@ -198,8 +198,11 @@ class VrSpatialTrackingService extends ChangeNotifier
   ];
   bool _airPaintEnabled = false;
   int _airPaintColorIndex = 0;
+  int _airPaintRevision = 0;
   final List<VrAirPaintStroke> _airPaintStrokes = <VrAirPaintStroke>[];
   bool _airPaintStrokeOpen = false;
+  bool _airPaintPinchLatched = false;
+  int _lastAirPaintSampleUs = -1;
   double? _latestArCoreDepthMeters;
   bool _arCoreRoomScanningEnabled = false;
   VrEMudraFusionState _latestEMudraState = VrEMudraFusionState.idle;
@@ -467,6 +470,7 @@ class VrSpatialTrackingService extends ChangeNotifier
 
   bool get airPaintEnabled => _airPaintEnabled;
   Color get activePaintColor => airPaintPalette[_airPaintColorIndex];
+  int get airPaintRevision => _airPaintRevision;
   List<VrAirPaintStroke> get airPaintStrokes =>
       List<VrAirPaintStroke>.unmodifiable(_airPaintStrokes);
   double? get latestArCoreDepthMeters => _latestArCoreDepthMeters;
@@ -478,25 +482,55 @@ class VrSpatialTrackingService extends ChangeNotifier
   VrRoomBoundaryState get latestBoundaryState =>
       roomGuardian.evaluate(_latestHeadPosition);
 
+  void _notifyListenersSafe() {
+    if (_disposed) return;
+    var inBuildPhase = false;
+    try {
+      inBuildPhase =
+          SchedulerBinding.instance.schedulerPhase ==
+          SchedulerPhase.persistentCallbacks;
+    } catch (_) {
+      inBuildPhase = false;
+    }
+    if (inBuildPhase) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed) notifyListeners();
+      });
+    } else {
+      notifyListeners();
+    }
+  }
+
   void setAirPaintEnabled(bool value) {
     if (_disposed || _airPaintEnabled == value) return;
     _airPaintEnabled = value;
-    if (!value) _airPaintStrokeOpen = false;
-    notifyListeners();
+    _airPaintRevision++;
+    if (value) {
+      // Ensure 21-pt hand tracking is awake whenever the user turns Air Paint ON.
+      _userDisabledHandLandmarker = false;
+      _syncHandLandmarkerState();
+    } else {
+      _airPaintStrokeOpen = false;
+      _airPaintPinchLatched = false;
+    }
+    _notifyListenersSafe();
   }
 
   void cycleAirPaintColor() {
     if (_disposed) return;
     _airPaintColorIndex = (_airPaintColorIndex + 1) % airPaintPalette.length;
     _airPaintStrokeOpen = false;
-    notifyListeners();
+    _airPaintRevision++;
+    _notifyListenersSafe();
   }
 
   void clearAirPaintStrokes() {
     if (_disposed) return;
     _airPaintStrokes.clear();
     _airPaintStrokeOpen = false;
-    notifyListeners();
+    _airPaintPinchLatched = false;
+    _airPaintRevision++;
+    _notifyListenersSafe();
   }
 
   void setRoomGuardianEnabled(bool value) {
@@ -551,6 +585,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     final desired =
         _handLandmarkerLeases > 0 ||
         _manualHandLandmarkerEnabled ||
+        _airPaintEnabled ||
         (_autoHandLandmarkerLeases > 0 && !_userDisabledHandLandmarker);
     final changed = visualTracking.handDetectionEnabled != desired;
     visualTracking.setHandDetectionEnabled(desired);
@@ -636,7 +671,16 @@ class VrSpatialTrackingService extends ChangeNotifier
       measuredDepthMeters: _latestArCoreDepthMeters,
     );
     _evaluateTriCameraEMudras();
-    notifyListeners();
+    if (_airPaintEnabled) {
+      final fused = dualHandFusion.sampleFusedHands(nowMicros: _nowUs);
+      if (fused != null && fused.hasTrackedHand) {
+        _recordAirPaintFromHands(fused);
+      } else {
+        _airPaintPinchLatched = false;
+        recordAirPaintSample(null, drawing: false);
+      }
+    }
+    _notifyListenersSafe();
   }
 
   /// Appends a live 3D Air Paint point when [drawing] is active (hand pinch or
@@ -650,20 +694,70 @@ class VrSpatialTrackingService extends ChangeNotifier
       _airPaintStrokes.add(
         VrAirPaintStroke(color: activePaintColor, points: [point.clone()]),
       );
-      if (_airPaintStrokes.length > 32) {
+      if (_airPaintStrokes.length > 48) {
         _airPaintStrokes.removeAt(0);
       }
       _airPaintStrokeOpen = true;
+      _airPaintRevision++;
+      _notifyListenersSafe();
       return;
     }
     final active = _airPaintStrokes.last;
     if (active.points.isEmpty ||
-        (active.points.last - point).length >= 0.012) {
+        (active.points.last - point).length >= 0.005) {
       active.points.add(point.clone());
-      if (active.points.length > 180) {
+      if (active.points.length > 240) {
         active.points.removeAt(0);
       }
+      _airPaintRevision++;
+      _notifyListenersSafe();
     }
+  }
+
+  void _recordAirPaintFromHands(VrTrackedHandsSnapshot snapshot) {
+    if (!_airPaintEnabled) {
+      _airPaintStrokeOpen = false;
+      _airPaintPinchLatched = false;
+      return;
+    }
+    if (snapshot.timestampMicros == _lastAirPaintSampleUs &&
+        _airPaintStrokeOpen) {
+      return;
+    }
+    _lastAirPaintSampleUs = snapshot.timestampMicros;
+    final right = snapshot.right;
+    final left = snapshot.left;
+    final rightStrength = right?.isTracked == true
+        ? math.max(
+            right!.pinchStrengthFor(VrPinchFinger.indexFinger),
+            right.pinchStrength,
+          )
+        : 0.0;
+    final leftStrength = left?.isTracked == true
+        ? math.max(
+            left!.pinchStrengthFor(VrPinchFinger.indexFinger),
+            left.pinchStrength,
+          )
+        : 0.0;
+    final VrTrackedHandSample? active;
+    final double strength;
+    if (rightStrength >= leftStrength && right != null && right.isTracked) {
+      active = right;
+      strength = rightStrength;
+    } else if (left != null && left.isTracked) {
+      active = left;
+      strength = leftStrength;
+    } else {
+      active = null;
+      strength = 0.0;
+    }
+    // Hysteresis keeps strokes continuous even through 1-frame MediaPipe jitter.
+    final drawing = _airPaintPinchLatched ? strength >= 0.48 : strength >= 0.66;
+    _airPaintPinchLatched = drawing;
+    recordAirPaintSample(
+      active?.pinchTipHeadRelativeMeters,
+      drawing: drawing,
+    );
   }
 
   @override
@@ -674,12 +768,15 @@ class VrSpatialTrackingService extends ChangeNotifier
           .predictLatestSolution()
           ?.toTrackedHandsSnapshot();
       if (beaconHands != null && beaconHands.hasTrackedHand) {
-        final active = beaconHands.activePointingHand ?? beaconHands.right;
-        recordAirPaintSample(
-          active?.headRelativeMeters,
-          drawing: active?.isPinching ?? false,
+        final tagged = VrTrackedHandsSnapshot(
+          left: beaconHands.left,
+          right: beaconHands.right,
+          timestampMicros: beaconHands.timestampMicros,
+          sourceLabel: beaconHands.sourceLabel,
+          airPaintActive: _airPaintEnabled,
         );
-        return beaconHands;
+        _recordAirPaintFromHands(tagged);
+        return tagged;
       }
       // When Desktop Estación Faro is actively tracking, do not spawn 2D
       // skin-color heuristic hands while the user's hands rest below the desk.
@@ -697,12 +794,15 @@ class VrSpatialTrackingService extends ChangeNotifier
       externalPinchStrength: extPinch,
     );
     if (fused != null && fused.hasTrackedHand) {
-      final active = fused.activePointingHand ?? fused.right ?? fused.left;
-      recordAirPaintSample(
-        active?.headRelativeMeters,
-        drawing: active?.isPinching ?? false,
+      final tagged = VrTrackedHandsSnapshot(
+        left: fused.left,
+        right: fused.right,
+        timestampMicros: fused.timestampMicros,
+        sourceLabel: fused.sourceLabel,
+        airPaintActive: _airPaintEnabled,
       );
-      return fused;
+      _recordAirPaintFromHands(tagged);
+      return tagged;
     }
 
     // Legacy fallback for simulated / streak-confirmed single-hand heuristics.
@@ -733,6 +833,8 @@ class VrSpatialTrackingService extends ChangeNotifier
       final snap = VrTrackedHandsSnapshot(
         right: VrTrackedHandSample(
           headRelativeMeters: rel,
+          pinchTipHeadRelativeMeters: rel,
+          palmDepthMeters: estDepth,
           confidence: conf,
           raised: uv.y < 0.62,
           pinchStrength: extPinch,
@@ -741,10 +843,12 @@ class VrSpatialTrackingService extends ChangeNotifier
         sourceLabel: visorConfirmed
             ? dualHandFusion.visorProfile.badgeLabel
             : 'Cámara Joystick 2D',
+        airPaintActive: _airPaintEnabled,
       );
-      recordAirPaintSample(rel, drawing: extPinch >= 0.72);
+      _recordAirPaintFromHands(snap);
       return snap;
     }
+    _airPaintPinchLatched = false;
     recordAirPaintSample(null, drawing: false);
     return null;
   }
