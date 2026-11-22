@@ -321,6 +321,22 @@ class VrPassthroughCameraSession extends ChangeNotifier
       );
       return;
     }
+    // Unified ARCore 6DoF Mixed Reality owns the rear physical camera and
+    // streams hardware Passthrough + 30Hz MediaPipe GPU Hands + Depth + Planes
+    // from one ARCore session — never suspend ARCore or open a competing CameraX.
+    final unifiedArCoreActive =
+        target == CameraLensDirection.back &&
+        _leases.values.any(
+          (l) =>
+              l.service != null &&
+              l.service!.unifiedArCoreMrEnabled &&
+              l.service!.enabled,
+        );
+    if (unifiedArCoreActive) {
+      await _releaseHardware();
+      _publish(VrPassthroughCameraStatus.ready);
+      return;
+    }
     if (_controller != null && _lens != target) await _releaseHardware();
     if (_controller != null) {
       await _suspendRequestedTracking();
@@ -707,9 +723,18 @@ class _VrPassthroughCameraFeedState extends State<VrPassthroughCameraFeed> {
 
   @override
   Widget build(BuildContext context) {
-    final ctrl = _session?.controllerFor(widget.lensDirection);
-    final hasPreview = ctrl != null && ctrl.value.isInitialized;
-    final statusMessage = _statusMessage;
+    final arCoreTexId =
+        widget.lensDirection == CameraLensDirection.back &&
+            widget.service?.unifiedArCoreMrEnabled == true
+        ? widget.service?.arCorePassthroughTextureId
+        : null;
+    final ctrl = arCoreTexId != null
+        ? null
+        : _session?.controllerFor(widget.lensDirection);
+    final hasArCoreTexture = arCoreTexId != null;
+    final hasPreview =
+        hasArCoreTexture || (ctrl != null && ctrl.value.isInitialized);
+    final statusMessage = hasArCoreTexture ? null : _statusMessage;
     return Container(
       decoration: const BoxDecoration(
         gradient: RadialGradient(
@@ -721,7 +746,18 @@ class _VrPassthroughCameraFeedState extends State<VrPassthroughCameraFeed> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (hasPreview)
+          if (hasArCoreTexture)
+            ClipRect(
+              child: FittedBox(
+                fit: widget.fit,
+                child: SizedBox(
+                  width: 1280,
+                  height: 720,
+                  child: Texture(textureId: arCoreTexId),
+                ),
+              ),
+            )
+          else if (ctrl != null && ctrl.value.isInitialized)
             ClipRect(
               child: ValueListenableBuilder<CameraValue>(
                 valueListenable: ctrl,
@@ -759,7 +795,9 @@ class _VrPassthroughCameraFeedState extends State<VrPassthroughCameraFeed> {
                   border: Border.all(color: const Color(0x6600E5FF)),
                 ),
                 child: Text(
-                  hasPreview
+                  hasArCoreTexture
+                      ? 'ARCore 6DoF · Manos · Depth'
+                      : hasPreview
                       ? (widget.lensDirection == CameraLensDirection.front
                             ? VrTranslationConstants.lensFrontLiveBadge
                             : '${VrTranslationConstants.lensBackLiveBadge} · '

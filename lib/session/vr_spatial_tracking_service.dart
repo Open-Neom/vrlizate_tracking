@@ -85,12 +85,22 @@ class AndroidVrSpatialTrackingPlatform
         'enablePlanes': enableRoomPlanesAndDepth,
         'enableDepth': enableRoomPlanesAndDepth,
         'enableLightEstimation': enableRoomPlanesAndDepth,
+        'enableHands': enableHandsFromArCore,
+        'enablePassthroughTexture': enablePassthroughTexture,
       }) ??
       {};
 
   /// Opt-in flag to enable ARCore plane finding, Depth API, and Environmental
   /// HDR light estimation on the next [start] call.
   bool enableRoomPlanesAndDepth = false;
+
+  /// When true, feeds ARCore's `frame.acquireCameraImage()` directly to native
+  /// MediaPipe 21-pt GPU HandLandmarker so 6DoF SLAM + Hands run from one camera.
+  bool enableHandsFromArCore = false;
+
+  /// When true, blits ARCore's hardware OES camera texture into a Flutter
+  /// `SurfaceTexture` and returns `passthroughTextureId` from [start].
+  bool enablePassthroughTexture = false;
 
   @override
   Future<void> stop() => _methods.invokeMethod<void>('stop');
@@ -204,7 +214,11 @@ class VrSpatialTrackingService extends ChangeNotifier
   bool _airPaintPinchLatched = false;
   int _lastAirPaintSampleUs = -1;
   double? _latestArCoreDepthMeters;
+  VrRoomDepthGrid? _latestDepthGrid;
+  int? _arCorePassthroughTextureId;
   bool _arCoreRoomScanningEnabled = false;
+  bool _unifiedArCoreMrEnabled = false;
+  final VrSpatialWindowManager spatialWindowManager = VrSpatialWindowManager();
   VrEMudraFusionState _latestEMudraState = VrEMudraFusionState.idle;
   bool _showSpatialBoundingBoxes = false;
   bool _preferUltraWideCamera = true;
@@ -474,7 +488,10 @@ class VrSpatialTrackingService extends ChangeNotifier
   List<VrAirPaintStroke> get airPaintStrokes =>
       List<VrAirPaintStroke>.unmodifiable(_airPaintStrokes);
   double? get latestArCoreDepthMeters => _latestArCoreDepthMeters;
+  VrRoomDepthGrid? get latestDepthGrid => _latestDepthGrid;
+  int? get arCorePassthroughTextureId => _arCorePassthroughTextureId;
   bool get arCoreRoomScanningEnabled => _arCoreRoomScanningEnabled;
+  bool get unifiedArCoreMrEnabled => _unifiedArCoreMrEnabled;
   VrCameraFovProfile get visorCameraFovProfile => dualHandFusion.visorProfile;
   VrDualDeviceHandComparison? get latestHandComparison =>
       dualHandFusion.latestComparison;
@@ -547,6 +564,39 @@ class VrSpatialTrackingService extends ChangeNotifier
       p.enableRoomPlanesAndDepth = value;
     }
     notifyListeners();
+  }
+
+  /// Enables or disables **Unified ARCore 6DoF Mixed Reality** (single-camera
+  /// ARCore 6DoF SLAM + hardware Passthrough texture + zero-copy MediaPipe 21-pt
+  /// GPU Hands + Depth Occlusion Grid + Plane Detection + Environmental HDR Light).
+  Future<void> setUnifiedArCoreMrEnabled(bool value) async {
+    if (_disposed || _unifiedArCoreMrEnabled == value) return;
+    _unifiedArCoreMrEnabled = value;
+    if (value) {
+      _arCoreRoomScanningEnabled = true;
+    }
+    final p = _platform;
+    if (p is AndroidVrSpatialTrackingPlatform) {
+      p.enableRoomPlanesAndDepth = value || _arCoreRoomScanningEnabled;
+      p.enableHandsFromArCore = value;
+      p.enablePassthroughTexture = value;
+    }
+    if (!value) {
+      _arCorePassthroughTextureId = null;
+      _latestDepthGrid = null;
+    }
+    notifyListeners();
+    if (_nativeRunning) {
+      // Restart ARCore cleanly with the updated feature config.
+      try {
+        await _platform.stop();
+      } catch (_) {}
+      _nativeRunning = false;
+      _arCorePassthroughTextureId = null;
+      await _reconcile();
+    } else if (value && !_enabled) {
+      await enable(requestPermission: true);
+    }
   }
 
   /// Queries static rear camera capabilities once to verify whether this
@@ -2781,6 +2831,12 @@ class VrSpatialTrackingService extends ChangeNotifier
                 await _cancelEvents();
                 _unavailable(response['reason'] as String? ?? 'unavailable');
               } else {
+                final texId = response['passthroughTextureId'];
+                _arCorePassthroughTextureId =
+                    texId is int && texId >= 0 ? texId : null;
+                if (_arCorePassthroughTextureId != null) {
+                  _notifyListenersSafe();
+                }
                 _lastReceiptUs = _nowUs;
                 _watchdog ??= Timer.periodic(
                   const Duration(milliseconds: 250),
@@ -2806,6 +2862,8 @@ class VrSpatialTrackingService extends ChangeNotifier
             _watchdog = null;
             if (_nativeRunning) {
               _nativeRunning = false;
+              _arCorePassthroughTextureId = null;
+              _latestDepthGrid = null;
               try {
                 await _platform.stop();
               } catch (_) {
@@ -2931,6 +2989,64 @@ class VrSpatialTrackingService extends ChangeNotifier
     final rawDepth = raw['centerDepthMeters'];
     if (rawDepth is num && rawDepth.isFinite && rawDepth > 0.15 && rawDepth < 6.0) {
       _latestArCoreDepthMeters = rawDepth.toDouble();
+    }
+    final rawGridW = raw['depthGridWidth'];
+    final rawGridH = raw['depthGridHeight'];
+    final rawGridMm = raw['depthGridMm'];
+    if (rawGridW is int &&
+        rawGridH is int &&
+        rawGridW > 0 &&
+        rawGridH > 0 &&
+        rawGridMm is List &&
+        rawGridMm.length == rawGridW * rawGridH) {
+      _latestDepthGrid = VrRoomDepthGrid.fromMillimeters(
+        width: rawGridW,
+        height: rawGridH,
+        depthsMm: rawGridMm.map((v) => v is num ? v.toInt() : 0).toList(),
+        timestampMicros: _nowUs,
+      );
+    }
+    final rawArHands = raw['hands'];
+    if (rawArHands is List) {
+      final parsedHands = <VrHandLandmarks21>[];
+      for (final item in rawArHands) {
+        if (item is! Map) continue;
+        final rawLms = item['landmarks'];
+        if (rawLms is! List || rawLms.length != 21) continue;
+        final pts = <vm.Vector3>[];
+        var validPts = true;
+        for (final lm in rawLms) {
+          if (lm is! Map) {
+            validPts = false;
+            break;
+          }
+          final lx = (lm['x'] as num?)?.toDouble();
+          final ly = (lm['y'] as num?)?.toDouble();
+          final lz = (lm['z'] as num?)?.toDouble() ?? 0.0;
+          if (lx == null || ly == null || !lx.isFinite || !ly.isFinite) {
+            validPts = false;
+            break;
+          }
+          pts.add(vm.Vector3(lx, ly, lz.isFinite ? lz : 0.0));
+        }
+        if (!validPts) continue;
+        final handStr = item['handedness']?.toString().toLowerCase() ?? 'right';
+        final score = ((item['score'] as num?)?.toDouble() ?? 0.85).clamp(
+          0.0,
+          1.0,
+        );
+        parsedHands.add(
+          VrHandLandmarks21(
+            hand: handStr == 'left' ? ControllerHand.left : ControllerHand.right,
+            landmarks: pts,
+            confidence: score,
+            timestampMicros: _nowUs,
+          ),
+        );
+      }
+      if (parsedHands.isNotEmpty) {
+        _onVisorHandsDetected(parsedHands, _nowUs);
+      }
     }
     final rawPlanes = raw['planes'];
     if (rawPlanes is List) {
