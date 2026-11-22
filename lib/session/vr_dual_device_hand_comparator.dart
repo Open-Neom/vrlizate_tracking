@@ -1,7 +1,8 @@
 import 'dart:math' as math;
 
 import 'package:vector_math/vector_math.dart' as vm;
-import 'package:vrlizate/vrlizate.dart' show OneEuroFilter;
+import 'package:vrlizate/vrlizate.dart'
+    show ControllerHand, OneEuroFilter, VrHandLandmarks21, VrPinchFinger;
 import 'package:vrlizate_scene/vrlizate_scene.dart'
     show VrTrackedHandSample, VrTrackedHandsSnapshot;
 
@@ -183,6 +184,15 @@ class VrDualDeviceHandFusionEngine {
   double _visorRightConf = 0.0;
   double _visorLeftPinch = 0.0;
   double _visorRightPinch = 0.0;
+  VrPinchFinger? _visorLeftActiveFinger;
+  VrPinchFinger? _visorRightActiveFinger;
+  Map<VrPinchFinger, double> _visorLeftFingerStrengths =
+      const <VrPinchFinger, double>{};
+  Map<VrPinchFinger, double> _visorRightFingerStrengths =
+      const <VrPinchFinger, double>{};
+  List<vm.Vector3>? _visorLeftLandmarks21;
+  List<vm.Vector3>? _visorRightLandmarks21;
+  int _lastMediaPipeHandsUs = -1;
   int _lastVisorUs = -1;
 
   vm.Vector3? _joystickHandRaw;
@@ -203,6 +213,77 @@ class VrDualDeviceHandFusionEngine {
     _visorProfile = VrCameraFovProfile.fromCameraDevices(devices);
   }
 
+  /// Records native 21-point MediaPipe `HandLandmarker` hands from the Visor
+  /// camera, computing scale-invariant 4-finger pinch strengths and full
+  /// landmark skeletons for Pinch Tap, Pinch Drag, and Wordsphere PinchType.
+  void updateVisorLandmarkedHands({
+    required int timestampMicros,
+    required List<VrHandLandmarks21> hands,
+    double? measuredDepthMeters,
+  }) {
+    final depth = (measuredDepthMeters != null &&
+            measuredDepthMeters.isFinite &&
+            measuredDepthMeters >= 0.25 &&
+            measuredDepthMeters <= 1.35)
+        ? measuredDepthMeters
+        : (_visorProfile.hasUltraWideFisheye ? 0.48 : 0.56);
+
+    _lastVisorUs = timestampMicros;
+    _lastMediaPipeHandsUs = timestampMicros;
+
+    VrHandLandmarks21? left;
+    VrHandLandmarks21? right;
+    for (final h in hands) {
+      if (h.hand == ControllerHand.left) {
+        if (left == null || h.confidence > left.confidence) left = h;
+      } else {
+        if (right == null || h.confidence > right.confidence) right = h;
+      }
+    }
+
+    if (left != null) {
+      final uv = left.palmCenterUv;
+      _visorLeftRaw = _visorProfile.projectUvToHeadRelativeMeters(
+        uv.x,
+        uv.y,
+        depthMeters: depth,
+      );
+      _visorLeftConf = left.confidence.clamp(0.35, 1.0);
+      _visorLeftFingerStrengths = left.allPinchStrengths;
+      _visorLeftActiveFinger = left.dominantPinchFinger;
+      _visorLeftPinch = left.maxPinchStrength;
+      _visorLeftLandmarks21 = left.landmarks;
+    } else {
+      _visorLeftRaw = null;
+      _visorLeftConf = 0.0;
+      _visorLeftPinch = 0.0;
+      _visorLeftActiveFinger = null;
+      _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
+      _visorLeftLandmarks21 = null;
+    }
+
+    if (right != null) {
+      final uv = right.palmCenterUv;
+      _visorRightRaw = _visorProfile.projectUvToHeadRelativeMeters(
+        uv.x,
+        uv.y,
+        depthMeters: depth,
+      );
+      _visorRightConf = right.confidence.clamp(0.35, 1.0);
+      _visorRightFingerStrengths = right.allPinchStrengths;
+      _visorRightActiveFinger = right.dominantPinchFinger;
+      _visorRightPinch = right.maxPinchStrength;
+      _visorRightLandmarks21 = right.landmarks;
+    } else {
+      _visorRightRaw = null;
+      _visorRightConf = 0.0;
+      _visorRightPinch = 0.0;
+      _visorRightActiveFinger = null;
+      _visorRightFingerStrengths = const <VrPinchFinger, double>{};
+      _visorRightLandmarks21 = null;
+    }
+  }
+
   /// Records a dual-hand observation extracted from the Visor camera frame,
   /// projected accurately using the verified [visorProfile] FOV (Fisheye `~120°`
   /// or Standard `~72°`) and optional ARCore depth [measuredDepthMeters].
@@ -216,6 +297,11 @@ class VrDualDeviceHandFusionEngine {
     double rightPinchStrength = 0.0,
     double? measuredDepthMeters,
   }) {
+    // Do not downgrade fresh 21-point MediaPipe landmarks with coarse skin blobs.
+    if (_lastMediaPipeHandsUs >= 0 &&
+        timestampMicros - _lastMediaPipeHandsUs <= 600000) {
+      return;
+    }
     final depth = (measuredDepthMeters != null &&
             measuredDepthMeters.isFinite &&
             measuredDepthMeters >= 0.25 &&
@@ -232,10 +318,16 @@ class VrDualDeviceHandFusionEngine {
       );
       _visorLeftConf = leftConfidence.clamp(0.0, 1.0);
       _visorLeftPinch = leftPinchStrength.clamp(0.0, 1.0);
+      _visorLeftActiveFinger = null;
+      _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
+      _visorLeftLandmarks21 = null;
     } else {
       _visorLeftRaw = null;
       _visorLeftConf = 0.0;
       _visorLeftPinch = 0.0;
+      _visorLeftActiveFinger = null;
+      _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
+      _visorLeftLandmarks21 = null;
     }
 
     if (rightUv != null && rightConfidence >= 0.25) {
@@ -246,10 +338,16 @@ class VrDualDeviceHandFusionEngine {
       );
       _visorRightConf = rightConfidence.clamp(0.0, 1.0);
       _visorRightPinch = rightPinchStrength.clamp(0.0, 1.0);
+      _visorRightActiveFinger = null;
+      _visorRightFingerStrengths = const <VrPinchFinger, double>{};
+      _visorRightLandmarks21 = null;
     } else {
       _visorRightRaw = null;
       _visorRightConf = 0.0;
       _visorRightPinch = 0.0;
+      _visorRightActiveFinger = null;
+      _visorRightFingerStrengths = const <VrPinchFinger, double>{};
+      _visorRightLandmarks21 = null;
     }
   }
 
@@ -387,6 +485,12 @@ class VrDualDeviceHandFusionEngine {
       _visorRightPinch,
       externalPinchStrength.clamp(0.0, 1.0),
     );
+    final mpActive =
+        _lastMediaPipeHandsUs >= 0 &&
+        (nowMicros - _lastMediaPipeHandsUs) <= freshnessMicros;
+    final effectiveSourceLabel = mpActive
+        ? '$sourceLabel · 21 pts MediaPipe'
+        : sourceLabel;
     return VrTrackedHandsSnapshot(
       left: fusedLeft == null
           ? null
@@ -395,6 +499,9 @@ class VrDualDeviceHandFusionEngine {
               confidence: leftConf,
               raised: fusedLeft.y > -0.22,
               pinchStrength: _visorLeftPinch,
+              activePinchFinger: _visorLeftActiveFinger,
+              fingerPinchStrengths: _visorLeftFingerStrengths,
+              landmarks21Normalized: _visorLeftLandmarks21,
             ),
       right: fusedRight == null
           ? null
@@ -403,9 +510,12 @@ class VrDualDeviceHandFusionEngine {
               confidence: rightConf,
               raised: fusedRight.y > -0.22,
               pinchStrength: effectiveRightPinch,
+              activePinchFinger: _visorRightActiveFinger,
+              fingerPinchStrengths: _visorRightFingerStrengths,
+              landmarks21Normalized: _visorRightLandmarks21,
             ),
       timestampMicros: nowMicros,
-      sourceLabel: sourceLabel,
+      sourceLabel: effectiveSourceLabel,
     );
   }
 
@@ -417,7 +527,16 @@ class VrDualDeviceHandFusionEngine {
     _joystickHandRaw = null;
     _visorLeftConf = 0.0;
     _visorRightConf = 0.0;
+    _visorLeftPinch = 0.0;
+    _visorRightPinch = 0.0;
+    _visorLeftActiveFinger = null;
+    _visorRightActiveFinger = null;
+    _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
+    _visorRightFingerStrengths = const <VrPinchFinger, double>{};
+    _visorLeftLandmarks21 = null;
+    _visorRightLandmarks21 = null;
     _joystickHandConf = 0.0;
+    _lastMediaPipeHandsUs = -1;
     _lastVisorUs = -1;
     _lastJoystickUs = -1;
     _latestComparison = null;

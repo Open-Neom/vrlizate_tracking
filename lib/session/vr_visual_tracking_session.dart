@@ -5,6 +5,7 @@ import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:vector_math/vector_math.dart' as vm;
+import 'package:vrlizate/vrlizate.dart' show VrHandLandmarks21;
 import 'package:vrlizate_joystick/vrlizate_joystick.dart';
 
 import 'vr_visual_marker_pose.dart';
@@ -35,9 +36,14 @@ class VrVisualTrackingSession extends ChangeNotifier {
   bool _enabled = false, _disposed = false, _distanceValidated = false;
   bool _bodyDetectionEnabled = false;
   bool _markerDetectionEnabled = false;
+  bool _handDetectionEnabled = false;
   Map<dynamic, dynamic>? _bodyResult;
+  List<VrHandLandmarks21> _detectedHands = const <VrHandLandmarks21>[];
   int _lastBodyUs = -2000000;
+  int _lastHandsUs = -2000000;
   int _lastMarkerUs = -1000000, _sequence = 0;
+  void Function(List<VrHandLandmarks21> hands, int timestampMicros)?
+  onHandsDetected;
   int _thermalRetryUs = 0;
   int _epoch = 0;
   Timer? _watchdog;
@@ -58,10 +64,17 @@ class VrVisualTrackingSession extends ChangeNotifier {
   bool get enabled => _enabled;
   bool get bodyDetectionEnabled => _bodyDetectionEnabled;
   bool get markerDetectionEnabled => _markerDetectionEnabled;
+  bool get handDetectionEnabled => _handDetectionEnabled;
   bool get hasAnalysisWork =>
       _enabled &&
       _nowUs() >= _thermalRetryUs &&
-      (_bodyDetectionEnabled || (_markerDetectionEnabled && _marker != null));
+      (_bodyDetectionEnabled ||
+          _handDetectionEnabled ||
+          (_markerDetectionEnabled && _marker != null));
+  List<VrHandLandmarks21> get detectedHands =>
+      _enabled && _handDetectionEnabled && (_nowUs() - _lastHandsUs < 750000)
+      ? _detectedHands
+      : const <VrHandLandmarks21>[];
   int get acceptedBodyProposals => _bodyAccepted;
   int get rejectedBodyProposals => _bodyRejected;
   double get analysisMaxHz => _budget.effectiveMaxHz;
@@ -123,7 +136,31 @@ class VrVisualTrackingSession extends ChangeNotifier {
     _budget.reset();
     _epoch++;
     _client.cancelPendingResults();
-    _setProcessingEnabled(_bodyDetectionEnabled || _markerDetectionEnabled);
+    _setProcessingEnabled(
+      _bodyDetectionEnabled ||
+          _handDetectionEnabled ||
+          _markerDetectionEnabled,
+    );
+    notifyListeners();
+  }
+
+  /// Enables/disables opt-in MediaPipe 21-point hand landmark detection over
+  /// the visor's existing camera stream (Pinch Tap, Pinch Drag & PinchType).
+  void setHandDetectionEnabled(bool value) {
+    if (_disposed || value == _handDetectionEnabled) return;
+    _handDetectionEnabled = value;
+    if (!value) {
+      _detectedHands = const <VrHandLandmarks21>[];
+      _lastHandsUs = -2000000;
+    }
+    _budget.reset();
+    _epoch++;
+    _client.cancelPendingResults();
+    _setProcessingEnabled(
+      _bodyDetectionEnabled ||
+          _handDetectionEnabled ||
+          _markerDetectionEnabled,
+    );
     notifyListeners();
   }
 
@@ -137,7 +174,11 @@ class VrVisualTrackingSession extends ChangeNotifier {
     _frameMirrored = false;
     _epoch++;
     _client.cancelPendingResults();
-    _setProcessingEnabled(_bodyDetectionEnabled || _markerDetectionEnabled);
+    _setProcessingEnabled(
+      _bodyDetectionEnabled ||
+          _handDetectionEnabled ||
+          _markerDetectionEnabled,
+    );
     notifyListeners();
   }
 
@@ -252,6 +293,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
           sequence: sequence,
           detectPose: _bodyDetectionEnabled,
           detectMarker: _markerDetectionEnabled && _marker != null,
+          detectHands: _handDetectionEnabled,
         );
         if (_disposed || !_enabled || epoch != _epoch) return;
         _acceptResult(
@@ -262,7 +304,10 @@ class VrVisualTrackingSession extends ChangeNotifier {
         _budget.recordCompletion(
           startedUs: now,
           finishedUs: _nowUs(),
-          confirmedBody: _bodyResult?['present'] == true || markerVisible,
+          confirmedBody:
+              _bodyResult?['present'] == true ||
+              _detectedHands.isNotEmpty ||
+              markerVisible,
         );
       }
     }());
@@ -399,6 +444,25 @@ class VrVisualTrackingSession extends ChangeNotifier {
       }
     } else {
       _bodyGate.reset();
+    }
+    if (_handDetectionEnabled) {
+      final rawHands = result['hands'];
+      final tsUs = sampledAtUs ?? _nowUs();
+      if (rawHands is List) {
+        final parsed = <VrHandLandmarks21>[];
+        for (final entry in rawHands) {
+          if (entry is Map) {
+            final hand = VrHandLandmarks21.fromNativeMap(
+              entry,
+              timestampMicros: tsUs,
+            );
+            if (hand != null) parsed.add(hand);
+          }
+        }
+        _detectedHands = List<VrHandLandmarks21>.unmodifiable(parsed);
+        _lastHandsUs = _nowUs();
+        onHandsDetected?.call(_detectedHands, _lastHandsUs);
+      }
     }
     _pose = null;
     _corners = null;

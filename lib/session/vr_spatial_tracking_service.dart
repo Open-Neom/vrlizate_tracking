@@ -115,6 +115,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     beaconClient.addListener(_onBeaconStateChanged);
     _beaconSub = beaconClient.solutions.listen(_onBeaconSolution);
     _beaconDirectiveSub = beaconClient.directives.listen(_onBeaconDirective);
+    visualTracking.onHandsDetected = _onVisorHandsDetected;
   }
 
   static const _ultrasonicChannel = MethodChannel('vrlizate/ultrasonic_sonar');
@@ -154,6 +155,8 @@ class VrSpatialTrackingService extends ChangeNotifier
   bool _enabling = false;
   int _enableRevision = 0;
   int _leases = 0;
+  int _handLandmarkerLeases = 0;
+  bool _manualHandLandmarkerEnabled = false;
   int _cameraSuspensions = 0;
   int _lastTimestamp = -1;
   int _lastPublishedTimestamp = -1;
@@ -541,6 +544,50 @@ class VrSpatialTrackingService extends ChangeNotifier
     return changed;
   }
 
+  /// Acquires a reference-counted lease for MediaPipe 21-point hand landmark
+  /// detection (e.g. while Wordsphere VR or Mixed-Reality Pinch Tap/Type is open).
+  void acquireHandLandmarkerLease() {
+    if (_disposed) return;
+    _handLandmarkerLeases++;
+    visualTracking.setHandDetectionEnabled(true);
+  }
+
+  /// Releases a previously acquired 21-point hand landmarker lease.
+  void releaseHandLandmarkerLease() {
+    if (_disposed) return;
+    _handLandmarkerLeases = math.max(0, _handLandmarkerLeases - 1);
+    visualTracking.setHandDetectionEnabled(
+      _handLandmarkerLeases > 0 || _manualHandLandmarkerEnabled,
+    );
+  }
+
+  /// Explicit user toggle for 21-point MediaPipe hand landmarking (Pinch Tap /
+  /// PinchType) from Settings.
+  void setHandLandmarkerEnabled(bool enabled) {
+    if (_disposed || _manualHandLandmarkerEnabled == enabled) return;
+    _manualHandLandmarkerEnabled = enabled;
+    visualTracking.setHandDetectionEnabled(
+      _handLandmarkerLeases > 0 || _manualHandLandmarkerEnabled,
+    );
+    notifyListeners();
+  }
+
+  bool get handLandmarkerEnabled => visualTracking.handDetectionEnabled;
+
+  void _onVisorHandsDetected(
+    List<VrHandLandmarks21> hands,
+    int timestampMicros,
+  ) {
+    if (_disposed) return;
+    dualHandFusion.updateVisorLandmarkedHands(
+      timestampMicros: timestampMicros,
+      hands: hands,
+      measuredDepthMeters: _latestArCoreDepthMeters,
+    );
+    _evaluateTriCameraEMudras();
+    notifyListeners();
+  }
+
   /// Appends a live 3D Air Paint point when [drawing] is active (hand pinch or
   /// `A` button while Air Paint mode is turned on).
   void recordAirPaintSample(vm.Vector3? point, {required bool drawing}) {
@@ -786,29 +833,58 @@ class VrSpatialTrackingService extends ChangeNotifier
     final observations = <VrEMudraCameraObservation>[];
 
     // 1. Camera 1: Smartphone Visor Ultra-Wide / Passthrough optical observation
-    //    Gated by lower-central ergonomic ROI (u ∈ [0.18..0.82], v ∈ [0.30..0.96])
-    //    and shed automatically above 1.8x telephoto zoom!
-    final visorInRoi = VrHandRoiBounds.visorFrontalHeadsetRoi.containsUv(
-      _visorHandUv.x,
-      _visorHandUv.y,
-    );
-    if (_visorHandDetected &&
-        visorInRoi &&
+    //    Prefer real 21-point MediaPipe HandLandmarker signatures when active;
+    //    otherwise fall back to lower-central ergonomic ROI skin heuristic.
+    final mpHands = visualTracking.detectedHands;
+    if (mpHands.isNotEmpty &&
         _currentCameraZoomRatio <=
             VrTriCameraSensingSchedule.maxHandSensingZoomRatio) {
+      VrHandMudraSignature? leftSig;
+      VrHandMudraSignature? rightSig;
+      var peakConf = 0.0;
+      for (final h in mpHands) {
+        final sig = h.toMudraSignature(
+          depthMeters: _latestArCoreDepthMeters ?? 0.46,
+        );
+        if (h.hand == ControllerHand.left) {
+          leftSig = sig;
+        } else {
+          rightSig = sig;
+        }
+        if (h.confidence > peakConf) peakConf = h.confidence;
+      }
       observations.add(
         VrEMudraCameraObservation(
           cameraRole: VrEMudraCameraRole.visorUltraWide,
-          confidence: 0.66,
-          rightHand: VrHandMudraSignature.fromCoarsePose(
-            hand: ControllerHand.right,
-            isPinching: false,
-            isOpenPalm: _visorLiveEdgeCells >= 26,
-            depthMeters: 0.44,
-          ),
+          confidence: peakConf.clamp(0.45, 0.98),
+          leftHand: leftSig,
+          rightHand: rightSig,
           timestampMicros: now,
         ),
       );
+    } else {
+      final visorInRoi = VrHandRoiBounds.visorFrontalHeadsetRoi.containsUv(
+        _visorHandUv.x,
+        _visorHandUv.y,
+      );
+      if (_visorHandDetected &&
+          visorInRoi &&
+          _currentCameraZoomRatio <=
+              VrTriCameraSensingSchedule.maxHandSensingZoomRatio) {
+        observations.add(
+          VrEMudraCameraObservation(
+            cameraRole: VrEMudraCameraRole.visorUltraWide,
+            confidence: 0.66,
+            rightHand: VrHandMudraSignature.fromCoarsePose(
+              hand: ControllerHand.right,
+              isPinching: false,
+              isOpenPalm: _visorLiveEdgeCells >= 26,
+              depthMeters: 0.44,
+            ),
+            timestampMicros: now,
+          ),
+        );
+      }
     }
 
     // 2. Camera 2: Smartphone Joystick upward palmar observation (Lazy Wakeup)
