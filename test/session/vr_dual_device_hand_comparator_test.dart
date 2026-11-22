@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vector_math/vector_math.dart' as vm;
+import 'package:vrlizate/vrlizate.dart' show ControllerHand, VrHandLandmarks21;
 import 'package:vrlizate_tracking/vrlizate_tracking.dart';
 
 void main() {
@@ -110,5 +111,64 @@ void main() {
       expect(snap.sourceLabel, 'Cámara Joystick 2D');
       expect(engine.latestComparison!.activeFusionMode, 'joystick_only');
     });
+  });
+
+  group('VrSpatialTrackingService auto hand-landmarker lease & clock sync', () {
+    test(
+      'auto lease enables 21-pt MediaPipe tracking, respects explicit OFF, and keeps hands fresh across clocks',
+      () {
+        var nowUs = 5000000;
+        final service = VrSpatialTrackingService(
+          observeLifecycle: false,
+          monotonicMicroseconds: () => nowUs,
+        );
+        addTearDown(service.dispose);
+
+        var notifications = 0;
+        service.addListener(() => notifications++);
+
+        expect(service.handLandmarkerEnabled, isFalse);
+        service.acquireAutoHandLandmarkerLease();
+        expect(service.handLandmarkerEnabled, isTrue);
+        expect(service.shouldRunVisorImageStream, isTrue);
+        expect(notifications, greaterThanOrEqualTo(1));
+
+        // Simulate MediaPipe hand arriving with a completely different timestamp
+        // domain (e.g. visualTracking internal Stopwatch vs service clock).
+        final lm = List<vm.Vector3>.generate(
+          21,
+          (i) => vm.Vector3(0.55 + i * 0.002, 0.42 - i * 0.002, 0.0),
+        );
+        // Bring thumb tip (4) and index tip (8) together for a clean pinch.
+        lm[0] = vm.Vector3(0.55, 0.56, 0.0);
+        lm[9] = vm.Vector3(0.55, 0.36, 0.0);
+        lm[4] = vm.Vector3(0.56, 0.34, 0.0);
+        lm[8] = vm.Vector3(0.565, 0.342, 0.0);
+        service.visualTracking.onHandsDetected?.call([
+          VrHandLandmarks21(
+            hand: ControllerHand.right,
+            landmarks: lm,
+            confidence: 0.92,
+            timestampMicros: 1234, // different clock domain!
+          ),
+        ], 1234);
+
+        final sampled = service.sampleTrackedHands();
+        expect(sampled, isNotNull);
+        expect(sampled!.right, isNotNull);
+        expect(sampled.right!.isPinching, isTrue);
+        expect(sampled.right!.landmarks21Normalized?.length, 21);
+
+        // Explicit user toggle OFF suppresses auto lease.
+        service.setHandLandmarkerEnabled(false);
+        expect(service.handLandmarkerEnabled, isFalse);
+
+        // Releasing auto lease keeps it off; toggling ON re-enables cleanly.
+        service.releaseAutoHandLandmarkerLease();
+        expect(service.handLandmarkerEnabled, isFalse);
+        service.setHandLandmarkerEnabled(true);
+        expect(service.handLandmarkerEnabled, isTrue);
+      },
+    );
   });
 }

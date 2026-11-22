@@ -156,7 +156,9 @@ class VrSpatialTrackingService extends ChangeNotifier
   int _enableRevision = 0;
   int _leases = 0;
   int _handLandmarkerLeases = 0;
+  int _autoHandLandmarkerLeases = 0;
   bool _manualHandLandmarkerEnabled = false;
+  bool _userDisabledHandLandmarker = false;
   int _cameraSuspensions = 0;
   int _lastTimestamp = -1;
   int _lastPublishedTimestamp = -1;
@@ -544,32 +546,63 @@ class VrSpatialTrackingService extends ChangeNotifier
     return changed;
   }
 
+  void _syncHandLandmarkerState() {
+    final desired =
+        _handLandmarkerLeases > 0 ||
+        _manualHandLandmarkerEnabled ||
+        (_autoHandLandmarkerLeases > 0 && !_userDisabledHandLandmarker);
+    final changed = visualTracking.handDetectionEnabled != desired;
+    visualTracking.setHandDetectionEnabled(desired);
+    if (changed) notifyListeners();
+  }
+
   /// Acquires a reference-counted lease for MediaPipe 21-point hand landmark
   /// detection (e.g. while Wordsphere VR or Mixed-Reality Pinch Tap/Type is open).
   void acquireHandLandmarkerLease() {
     if (_disposed) return;
     _handLandmarkerLeases++;
-    visualTracking.setHandDetectionEnabled(true);
+    _syncHandLandmarkerState();
   }
 
   /// Releases a previously acquired 21-point hand landmarker lease.
   void releaseHandLandmarkerLease() {
     if (_disposed) return;
     _handLandmarkerLeases = math.max(0, _handLandmarkerLeases - 1);
-    visualTracking.setHandDetectionEnabled(
-      _handLandmarkerLeases > 0 || _manualHandLandmarkerEnabled,
-    );
+    _syncHandLandmarkerState();
+  }
+
+  /// Acquires an automatic VR-stereo / Passthrough lease for 21-point MediaPipe
+  /// hand tracking and Pinch gestures, active unless the user explicitly turned
+  /// hand tracking OFF in Settings.
+  void acquireAutoHandLandmarkerLease() {
+    if (_disposed) return;
+    _autoHandLandmarkerLeases++;
+    _syncHandLandmarkerState();
+  }
+
+  /// Releases an automatic VR-stereo / Passthrough hand-tracking lease.
+  void releaseAutoHandLandmarkerLease() {
+    if (_disposed) return;
+    _autoHandLandmarkerLeases = math.max(0, _autoHandLandmarkerLeases - 1);
+    _syncHandLandmarkerState();
   }
 
   /// Explicit user toggle for 21-point MediaPipe hand landmarking (Pinch Tap /
   /// PinchType) from Settings.
   void setHandLandmarkerEnabled(bool enabled) {
-    if (_disposed || _manualHandLandmarkerEnabled == enabled) return;
-    _manualHandLandmarkerEnabled = enabled;
-    visualTracking.setHandDetectionEnabled(
-      _handLandmarkerLeases > 0 || _manualHandLandmarkerEnabled,
-    );
-    notifyListeners();
+    if (_disposed) return;
+    final prevEffective = visualTracking.handDetectionEnabled;
+    if (enabled) {
+      _manualHandLandmarkerEnabled = true;
+      _userDisabledHandLandmarker = false;
+    } else {
+      _manualHandLandmarkerEnabled = false;
+      _userDisabledHandLandmarker = true;
+    }
+    _syncHandLandmarkerState();
+    if (prevEffective == visualTracking.handDetectionEnabled) {
+      notifyListeners();
+    }
   }
 
   bool get handLandmarkerEnabled => visualTracking.handDetectionEnabled;
@@ -579,8 +612,10 @@ class VrSpatialTrackingService extends ChangeNotifier
     int timestampMicros,
   ) {
     if (_disposed) return;
+    // Stamp with this service's monotonic clock so sampleFusedHands() compares
+    // timestamps within the exact same clock domain.
     dualHandFusion.updateVisorLandmarkedHands(
-      timestampMicros: timestampMicros,
+      timestampMicros: _nowUs,
       hands: hands,
       measuredDepthMeters: _latestArCoreDepthMeters,
     );
