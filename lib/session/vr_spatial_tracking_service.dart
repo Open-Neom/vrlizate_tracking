@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -553,7 +554,22 @@ class VrSpatialTrackingService extends ChangeNotifier
         (_autoHandLandmarkerLeases > 0 && !_userDisabledHandLandmarker);
     final changed = visualTracking.handDetectionEnabled != desired;
     visualTracking.setHandDetectionEnabled(desired);
-    if (changed) notifyListeners();
+    if (!changed) return;
+    var inBuildPhase = false;
+    try {
+      inBuildPhase =
+          SchedulerBinding.instance.schedulerPhase ==
+          SchedulerPhase.persistentCallbacks;
+    } catch (_) {
+      inBuildPhase = false;
+    }
+    if (inBuildPhase) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed) notifyListeners();
+      });
+    } else {
+      notifyListeners();
+    }
   }
 
   /// Acquires a reference-counted lease for MediaPipe 21-point hand landmark
