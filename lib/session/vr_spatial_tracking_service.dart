@@ -719,6 +719,9 @@ class VrSpatialTrackingService extends ChangeNotifier
       timestampMicros: _nowUs,
       hands: hands,
       measuredDepthMeters: _latestArCoreDepthMeters,
+      depthGrid: _latestDepthGrid,
+      headPosition: _tracking ? _latestHeadPosition : null,
+      headOrientation: _tracking ? _latestHeadOrientation : null,
     );
     _evaluateTriCameraEMudras();
     if (_airPaintEnabled) {
@@ -3023,38 +3026,13 @@ class VrSpatialTrackingService extends ChangeNotifier
       final parsedHands = <VrHandLandmarks21>[];
       for (final item in rawArHands) {
         if (item is! Map) continue;
-        final rawLms = item['landmarks'];
-        if (rawLms is! List || rawLms.length != 21) continue;
-        final pts = <vm.Vector3>[];
-        var validPts = true;
-        for (final lm in rawLms) {
-          if (lm is! Map) {
-            validPts = false;
-            break;
-          }
-          final lx = (lm['x'] as num?)?.toDouble();
-          final ly = (lm['y'] as num?)?.toDouble();
-          final lz = (lm['z'] as num?)?.toDouble() ?? 0.0;
-          if (lx == null || ly == null || !lx.isFinite || !ly.isFinite) {
-            validPts = false;
-            break;
-          }
-          pts.add(vm.Vector3(lx, ly, lz.isFinite ? lz : 0.0));
+        final hand = VrHandLandmarks21.fromNativeMap(
+          item,
+          timestampMicros: _nowUs,
+        );
+        if (hand != null) {
+          parsedHands.add(hand);
         }
-        if (!validPts) continue;
-        final handStr = item['handedness']?.toString().toLowerCase() ?? 'right';
-        final score = ((item['score'] as num?)?.toDouble() ?? 0.85).clamp(
-          0.0,
-          1.0,
-        );
-        parsedHands.add(
-          VrHandLandmarks21(
-            hand: handStr == 'left' ? ControllerHand.left : ControllerHand.right,
-            landmarks: pts,
-            confidence: score,
-            timestampMicros: _nowUs,
-          ),
-        );
       }
       if (parsedHands.isNotEmpty) {
         _onVisorHandsDetected(parsedHands, _nowUs);

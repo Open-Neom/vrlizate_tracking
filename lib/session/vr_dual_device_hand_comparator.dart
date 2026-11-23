@@ -12,7 +12,9 @@ import 'package:vrlizate/vrlizate.dart'
         VrHandPosture,
         VrPinchFinger;
 import 'package:vrlizate_scene/vrlizate_scene.dart'
-    show VrTrackedHandSample, VrTrackedHandsSnapshot;
+    show VrRoomDepthGrid, VrTrackedHandSample, VrTrackedHandsSnapshot;
+
+import 'vr_hand_kinematic_solver.dart';
 
 /// Verified optical field-of-view profile for the Visor's rear world camera.
 ///
@@ -213,6 +215,11 @@ class VrDualDeviceHandFusionEngine {
     minCutoff: 3.8,
     beta: 0.22,
   );
+  final VrHandKinematicSolver kinematicSolver = VrHandKinematicSolver();
+  bool _visorLeftInfilled = false;
+  bool _visorRightInfilled = false;
+  vm.Vector3? _lastHeadPos;
+  vm.Quaternion? _lastHeadOrientation;
 
   vm.Vector3? _visorLeftRaw;
   vm.Vector3? _visorRightRaw;
@@ -296,12 +303,13 @@ class VrDualDeviceHandFusionEngine {
 
   /// Estimates real metric distance (`Z`, meters) from the Visor camera to a
   /// tracked 21-point hand using anatomical palm span (`wrist(0) <-> middleMCP(9)`
-  /// ≈ `0.088 m`) and the verified camera horizontal FOV, optionally fused with
-  /// ARCore hardware depth when present.
+  /// ≈ `0.088 m`) and the verified camera horizontal FOV, fused with per-hand
+  /// ARCore 16-bit depth (when available) or room depth grid at the palm UV.
   double _estimatePalmDepthMeters(
     VrHandLandmarks21 hand,
-    double? measuredDepthMeters,
-  ) {
+    double? measuredDepthMeters, {
+    VrRoomDepthGrid? depthGrid,
+  }) {
     final wrist = hand.landmarks[0];
     final middleMcp = hand.landmarks[9];
     final dx = middleMcp.x - wrist.x;
@@ -313,26 +321,63 @@ class VrDualDeviceHandFusionEngine {
     );
     final fNorm = 0.5 / math.tan(hfovRad * 0.5);
     final palmEst = (0.088 * fNorm / palmNorm).clamp(0.24, 1.35);
+
+    // Priority 1: Per-hand 3x3 median ARCore 16-bit depth sampled directly at
+    // this hand's palm pixels in the exact same camera frame.
+    final directArDepth = hand.measuredPalmDepthMeters;
+    if (directArDepth != null &&
+        directArDepth.isFinite &&
+        directArDepth >= 0.20 &&
+        directArDepth <= 1.35) {
+      // Reject obvious background bleed (> 45 cm farther than optical palm span).
+      if (directArDepth <= palmEst + 0.45) {
+        return (directArDepth * 0.80 + palmEst * 0.20).clamp(0.22, 1.35);
+      }
+    }
+
+    // Priority 2: Bilinear ARCore depth grid sampled at the palm's UV center,
+    // gated to arm-reach consistency against optical palm span.
+    if (depthGrid != null) {
+      final uv = hand.palmCenterUv;
+      final gridDepth = depthGrid.sampleNormalized(uv.x, uv.y);
+      if (gridDepth != null &&
+          gridDepth.isFinite &&
+          gridDepth >= 0.22 &&
+          gridDepth <= 1.15 &&
+          (gridDepth - palmEst).abs() <= 0.30) {
+        return (gridDepth * 0.72 + palmEst * 0.28).clamp(0.22, 1.35);
+      }
+    }
+
+    // Priority 3: Legacy center depth measurement (only if close to palm scale).
     if (measuredDepthMeters != null &&
         measuredDepthMeters.isFinite &&
         measuredDepthMeters >= 0.25 &&
-        measuredDepthMeters <= 1.35) {
-      return (measuredDepthMeters * 0.65 + palmEst * 0.35).clamp(0.24, 1.35);
+        measuredDepthMeters <= 1.35 &&
+        (measuredDepthMeters - palmEst).abs() <= 0.35) {
+      return (measuredDepthMeters * 0.55 + palmEst * 0.45).clamp(0.24, 1.35);
     }
     return palmEst;
   }
 
   /// Records native 21-point MediaPipe `HandLandmarker` hands from the Visor
-  /// camera, computing scale-invariant 4-finger pinch strengths, live metric
-  /// palm-span depth (`Z`), exact 3D pinch-tip coordinates, and full landmark
-  /// skeletons for Pinch Tap, 3D Pinch-Grab, Air Paint, and Wordsphere PinchType.
+  /// camera, stabilizing 21-joint skeletons via [VrHandKinematicSolver]
+  /// (Monado-Mercury anatomical bone lengths + One-Euro + HaWoR world-space
+  /// head-motion decoupling & FOV-edge infiller), fused with ARCore depth.
   void updateVisorLandmarkedHands({
     required int timestampMicros,
     required List<VrHandLandmarks21> hands,
     double? measuredDepthMeters,
+    VrRoomDepthGrid? depthGrid,
+    vm.Vector3? headPosition,
+    vm.Quaternion? headOrientation,
   }) {
     _lastVisorUs = timestampMicros;
     _lastMediaPipeHandsUs = timestampMicros;
+    if (headPosition != null && headOrientation != null) {
+      _lastHeadPos = headPosition.clone();
+      _lastHeadOrientation = headOrientation.clone();
+    }
 
     VrHandLandmarks21? left;
     VrHandLandmarks21? right;
@@ -345,89 +390,194 @@ class VrDualDeviceHandFusionEngine {
     }
 
     if (left != null) {
-      final rawDepth = _estimatePalmDepthMeters(left, measuredDepthMeters);
+      final rawDepth = _estimatePalmDepthMeters(
+        left,
+        measuredDepthMeters,
+        depthGrid: depthGrid,
+      );
       _visorLeftDepthMeters = _hasLeftDepth
           ? (_visorLeftDepthMeters * 0.55 + rawDepth * 0.45)
           : rawDepth;
       _hasLeftDepth = true;
+      final pinchDepth =
+          (left.measuredPinchDepthMeters != null &&
+              (left.measuredPinchDepthMeters! - _visorLeftDepthMeters).abs() <=
+                  0.22)
+          ? (left.measuredPinchDepthMeters! * 0.70 +
+                _visorLeftDepthMeters * 0.30)
+          : _visorLeftDepthMeters;
       final uv = left.palmCenterUv;
-      _visorLeftRaw = _visorProfile.projectUvToHeadRelativeMeters(
+      final rawHeadRel = _visorProfile.projectUvToHeadRelativeMeters(
         uv.x,
         uv.y,
         depthMeters: _visorLeftDepthMeters,
       );
       final thumbTip = left.landmarks[4];
       final indexTip = left.landmarks[8];
-      _visorLeftPinchTipRaw = _visorProfile.projectUvToHeadRelativeMeters(
+      final rawPinchHeadRel = _visorProfile.projectUvToHeadRelativeMeters(
         (thumbTip.x + indexTip.x) * 0.5,
         (thumbTip.y + indexTip.y) * 0.5,
-        depthMeters: _visorLeftDepthMeters,
+        depthMeters: pinchDepth,
       );
-      _visorLeftConf = left.confidence.clamp(0.35, 1.0);
-      _visorLeftFingerStrengths = left.allPinchStrengths;
-      _visorLeftActiveFinger = left.dominantPinchFinger;
-      _visorLeftPinch = left.maxPinchStrength;
-      _visorLeftLandmarks21 = left.landmarks;
-      _visorLeftWorldLandmarks21 = left.worldLandmarks;
-      final leftGesture = left.classifyPosture();
+      final stabilized = kinematicSolver.stabilizeObserved(
+        hand: ControllerHand.left,
+        timestampMicros: timestampMicros,
+        rawLandmarks21Normalized: left.landmarks,
+        rawWorldLandmarks21: left.worldLandmarks,
+        rawHeadRelativeMeters: rawHeadRel,
+        rawPinchTipHeadRelativeMeters: rawPinchHeadRel,
+        confidence: left.confidence.clamp(0.35, 1.0),
+        headPosition: headPosition ?? _lastHeadPos,
+        headOrientation: headOrientation ?? _lastHeadOrientation,
+      );
+      final cleanLeft = VrHandLandmarks21(
+        hand: ControllerHand.left,
+        landmarks: stabilized.landmarks21Normalized,
+        worldLandmarks: stabilized.worldLandmarks21,
+        confidence: stabilized.confidence,
+        timestampMicros: timestampMicros,
+        measuredPalmDepthMeters: left.measuredPalmDepthMeters,
+        measuredPinchDepthMeters: left.measuredPinchDepthMeters,
+      );
+      _visorLeftRaw = stabilized.headRelativeMeters;
+      _visorLeftPinchTipRaw = stabilized.pinchTipHeadRelativeMeters;
+      _visorLeftInfilled = false;
+      _visorLeftConf = cleanLeft.confidence.clamp(0.35, 1.0);
+      _visorLeftFingerStrengths = cleanLeft.allPinchStrengths;
+      _visorLeftActiveFinger = cleanLeft.dominantPinchFinger;
+      _visorLeftPinch = cleanLeft.maxPinchStrength;
+      _visorLeftLandmarks21 = cleanLeft.landmarks;
+      _visorLeftWorldLandmarks21 = cleanLeft.worldLandmarks;
+      final leftGesture = cleanLeft.classifyPosture();
       _visorLeftPosture = leftGesture.posture;
       _visorLeftOpenness = leftGesture.openness;
     } else {
-      _visorLeftRaw = null;
-      _visorLeftPinchTipRaw = null;
-      _hasLeftDepth = false;
-      _visorLeftConf = 0.0;
-      _visorLeftPinch = 0.0;
-      _visorLeftActiveFinger = null;
-      _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
-      _visorLeftLandmarks21 = null;
-      _visorLeftWorldLandmarks21 = null;
-      _visorLeftPosture = VrHandPosture.unknown;
-      _visorLeftOpenness = 0.5;
+      final infilled = kinematicSolver.infillIfDropout(
+        hand: ControllerHand.left,
+        nowMicros: timestampMicros,
+        headPosition: headPosition ?? _lastHeadPos,
+        headOrientation: headOrientation ?? _lastHeadOrientation,
+      );
+      if (infilled != null) {
+        _visorLeftRaw = infilled.headRelativeMeters;
+        _visorLeftPinchTipRaw = infilled.pinchTipHeadRelativeMeters;
+        _visorLeftInfilled = true;
+        _visorLeftConf = infilled.confidence;
+        _visorLeftLandmarks21 = infilled.landmarks21Normalized;
+        _visorLeftWorldLandmarks21 = infilled.worldLandmarks21;
+      } else {
+        _visorLeftRaw = null;
+        _visorLeftPinchTipRaw = null;
+        _visorLeftInfilled = false;
+        _hasLeftDepth = false;
+        _visorLeftConf = 0.0;
+        _visorLeftPinch = 0.0;
+        _visorLeftActiveFinger = null;
+        _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
+        _visorLeftLandmarks21 = null;
+        _visorLeftWorldLandmarks21 = null;
+        _visorLeftPosture = VrHandPosture.unknown;
+        _visorLeftOpenness = 0.5;
+      }
     }
 
     if (right != null) {
-      final rawDepth = _estimatePalmDepthMeters(right, measuredDepthMeters);
+      final rawDepth = _estimatePalmDepthMeters(
+        right,
+        measuredDepthMeters,
+        depthGrid: depthGrid,
+      );
       _visorRightDepthMeters = _hasRightDepth
           ? (_visorRightDepthMeters * 0.55 + rawDepth * 0.45)
           : rawDepth;
       _hasRightDepth = true;
+      final pinchDepth =
+          (right.measuredPinchDepthMeters != null &&
+              (right.measuredPinchDepthMeters! - _visorRightDepthMeters)
+                      .abs() <=
+                  0.22)
+          ? (right.measuredPinchDepthMeters! * 0.70 +
+                _visorRightDepthMeters * 0.30)
+          : _visorRightDepthMeters;
       final uv = right.palmCenterUv;
-      _visorRightRaw = _visorProfile.projectUvToHeadRelativeMeters(
+      final rawHeadRel = _visorProfile.projectUvToHeadRelativeMeters(
         uv.x,
         uv.y,
         depthMeters: _visorRightDepthMeters,
       );
       final thumbTip = right.landmarks[4];
       final indexTip = right.landmarks[8];
-      _visorRightPinchTipRaw = _visorProfile.projectUvToHeadRelativeMeters(
+      final rawPinchHeadRel = _visorProfile.projectUvToHeadRelativeMeters(
         (thumbTip.x + indexTip.x) * 0.5,
         (thumbTip.y + indexTip.y) * 0.5,
-        depthMeters: _visorRightDepthMeters,
+        depthMeters: pinchDepth,
       );
-      _visorRightConf = right.confidence.clamp(0.35, 1.0);
-      _visorRightFingerStrengths = right.allPinchStrengths;
-      _visorRightActiveFinger = right.dominantPinchFinger;
-      _visorRightPinch = right.maxPinchStrength;
-      _visorRightLandmarks21 = right.landmarks;
-      _visorRightWorldLandmarks21 = right.worldLandmarks;
-      final rightGesture = right.classifyPosture();
+      final stabilized = kinematicSolver.stabilizeObserved(
+        hand: ControllerHand.right,
+        timestampMicros: timestampMicros,
+        rawLandmarks21Normalized: right.landmarks,
+        rawWorldLandmarks21: right.worldLandmarks,
+        rawHeadRelativeMeters: rawHeadRel,
+        rawPinchTipHeadRelativeMeters: rawPinchHeadRel,
+        confidence: right.confidence.clamp(0.35, 1.0),
+        headPosition: headPosition ?? _lastHeadPos,
+        headOrientation: headOrientation ?? _lastHeadOrientation,
+      );
+      final cleanRight = VrHandLandmarks21(
+        hand: ControllerHand.right,
+        landmarks: stabilized.landmarks21Normalized,
+        worldLandmarks: stabilized.worldLandmarks21,
+        confidence: stabilized.confidence,
+        timestampMicros: timestampMicros,
+        measuredPalmDepthMeters: right.measuredPalmDepthMeters,
+        measuredPinchDepthMeters: right.measuredPinchDepthMeters,
+      );
+      _visorRightRaw = stabilized.headRelativeMeters;
+      _visorRightPinchTipRaw = stabilized.pinchTipHeadRelativeMeters;
+      _visorRightInfilled = false;
+      _visorRightConf = cleanRight.confidence.clamp(0.35, 1.0);
+      _visorRightFingerStrengths = cleanRight.allPinchStrengths;
+      _visorRightActiveFinger = cleanRight.dominantPinchFinger;
+      _visorRightPinch = cleanRight.maxPinchStrength;
+      _visorRightLandmarks21 = cleanRight.landmarks;
+      _visorRightWorldLandmarks21 = cleanRight.worldLandmarks;
+      final rightGesture = cleanRight.classifyPosture();
       _visorRightPosture = rightGesture.posture;
       _visorRightOpenness = rightGesture.openness;
     } else {
-      _visorRightRaw = null;
-      _visorRightPinchTipRaw = null;
-      _hasRightDepth = false;
-      _visorRightConf = 0.0;
-      _visorRightPinch = 0.0;
-      _visorRightActiveFinger = null;
-      _visorRightFingerStrengths = const <VrPinchFinger, double>{};
-      _visorRightLandmarks21 = null;
-      _visorRightWorldLandmarks21 = null;
-      _visorRightPosture = VrHandPosture.unknown;
-      _visorRightOpenness = 0.5;
+      final infilled = kinematicSolver.infillIfDropout(
+        hand: ControllerHand.right,
+        nowMicros: timestampMicros,
+        headPosition: headPosition ?? _lastHeadPos,
+        headOrientation: headOrientation ?? _lastHeadOrientation,
+      );
+      if (infilled != null) {
+        _visorRightRaw = infilled.headRelativeMeters;
+        _visorRightPinchTipRaw = infilled.pinchTipHeadRelativeMeters;
+        _visorRightInfilled = true;
+        _visorRightConf = infilled.confidence;
+        _visorRightLandmarks21 = infilled.landmarks21Normalized;
+        _visorRightWorldLandmarks21 = infilled.worldLandmarks21;
+      } else {
+        _visorRightRaw = null;
+        _visorRightPinchTipRaw = null;
+        _visorRightInfilled = false;
+        _hasRightDepth = false;
+        _visorRightConf = 0.0;
+        _visorRightPinch = 0.0;
+        _visorRightActiveFinger = null;
+        _visorRightFingerStrengths = const <VrPinchFinger, double>{};
+        _visorRightLandmarks21 = null;
+        _visorRightWorldLandmarks21 = null;
+        _visorRightPosture = VrHandPosture.unknown;
+        _visorRightOpenness = 0.5;
+      }
     }
   }
+
+  /// True when either visor hand is currently bridged by the short FOV-edge
+  /// kinematic motion infiller.
+  bool get hasInfilledHand => _visorLeftInfilled || _visorRightInfilled;
 
   /// Records a dual-hand observation extracted from the Visor camera frame,
   /// projected accurately using the verified [visorProfile] FOV (Fisheye `~120°`
@@ -938,12 +1088,22 @@ class VrDualDeviceHandFusionEngine {
     final pcFresh =
         _lastPcUs >= 0 && (nowMicros - _lastPcUs) <= freshnessMicros;
 
-    final visorLeft = visorFresh ? _visorLeftRaw : null;
-    final visorRight = visorFresh ? _visorRightRaw : null;
     final pcLeft = pcFresh ? _pcLeftRaw : null;
     final pcRight = pcFresh ? _pcRightRaw : null;
     final joyRightRaw = joyFresh ? _joystickHandRaw : null;
     final joyLeftRaw = joyFresh ? _joystickLeftRaw : null;
+
+    // In 2D/3D multi-camera mode, never overlay a short FOV-edge visor infill
+    // prediction when another camera (Joystick C3 or Desktop Faro C_PC) has a
+    // live observation of that hand: hand off immediately at 0 ms!
+    final visorLeft =
+        visorFresh && !(_visorLeftInfilled && (joyLeftRaw != null || pcLeft != null))
+        ? _visorLeftRaw
+        : null;
+    final visorRight =
+        visorFresh && !(_visorRightInfilled && (joyRightRaw != null || pcRight != null))
+        ? _visorRightRaw
+        : null;
 
     final joyRight = _alignedJoystickPos(
       joyRightRaw,
