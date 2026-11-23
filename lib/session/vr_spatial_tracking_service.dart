@@ -1817,12 +1817,16 @@ class VrSpatialTrackingService extends ChangeNotifier
     double? rightHandDepthMeters,
     double? rightHandPinchStrength,
     String? rightHandPinchFinger,
+    String? rightHandGesture,
+    double? rightHandOpenness,
     double? leftHandU,
     double? leftHandV,
     double? leftHandConfidence,
     double? leftHandDepthMeters,
     double? leftHandPinchStrength,
     String? leftHandPinchFinger,
+    String? leftHandGesture,
+    double? leftHandOpenness,
     String? handTrackingSource,
     double? visorU,
     double? visorV,
@@ -1936,6 +1940,8 @@ class VrSpatialTrackingService extends ChangeNotifier
         rightDepthMeters: rightHandDepthMeters,
         rightPinchStrength: (rightHandPinchStrength ?? 0.0).clamp(0.0, 1.0),
         rightPinchFinger: rightHandPinchFinger,
+        rightGesture: rightHandGesture,
+        rightOpenness: rightHandOpenness,
         leftUv: leftHandValid
             ? vm.Vector2(leftHandU.clamp(0.0, 1.0), leftHandV.clamp(0.0, 1.0))
             : null,
@@ -1945,6 +1951,8 @@ class VrSpatialTrackingService extends ChangeNotifier
         leftDepthMeters: leftHandDepthMeters,
         leftPinchStrength: (leftHandPinchStrength ?? 0.0).clamp(0.0, 1.0),
         leftPinchFinger: leftHandPinchFinger,
+        leftGesture: leftHandGesture,
+        leftOpenness: leftHandOpenness,
         acousticRangeMeters: rangeMeters,
       );
     } else if (handValid) {

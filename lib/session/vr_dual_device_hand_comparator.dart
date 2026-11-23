@@ -2,7 +2,13 @@ import 'dart:math' as math;
 
 import 'package:vector_math/vector_math.dart' as vm;
 import 'package:vrlizate/vrlizate.dart'
-    show ControllerHand, OneEuroFilter, VrHandLandmarks21, VrPinchFinger;
+    show
+        ControllerHand,
+        OneEuroFilter,
+        VrHandLandmarks21,
+        VrHandLandmarks21GestureExt,
+        VrHandPosture,
+        VrPinchFinger;
 import 'package:vrlizate_scene/vrlizate_scene.dart'
     show VrTrackedHandSample, VrTrackedHandsSnapshot;
 
@@ -149,6 +155,10 @@ final class VrDualDeviceHandComparison {
     required this.activeFusionMode,
     required this.summaryBadge,
     required this.timestampMicros,
+    this.fusedLeftPosture = VrHandPosture.unknown,
+    this.fusedRightPosture = VrHandPosture.unknown,
+    this.joystickLeftPosture = VrHandPosture.unknown,
+    this.joystickRightPosture = VrHandPosture.unknown,
   });
 
   final VrCameraFovProfile visorProfile;
@@ -170,6 +180,10 @@ final class VrDualDeviceHandComparison {
   final String activeFusionMode;
   final String summaryBadge;
   final int timestampMicros;
+  final VrHandPosture fusedLeftPosture;
+  final VrHandPosture fusedRightPosture;
+  final VrHandPosture joystickLeftPosture;
+  final VrHandPosture joystickRightPosture;
 
   bool get pcSeesAnyHand => pcSeesLeft || pcSeesRight;
 }
@@ -218,6 +232,10 @@ class VrDualDeviceHandFusionEngine {
       const <VrPinchFinger, double>{};
   List<vm.Vector3>? _visorLeftLandmarks21;
   List<vm.Vector3>? _visorRightLandmarks21;
+  VrHandPosture _visorLeftPosture = VrHandPosture.unknown;
+  VrHandPosture _visorRightPosture = VrHandPosture.unknown;
+  double _visorLeftOpenness = 0.5;
+  double _visorRightOpenness = 0.5;
   int _lastMediaPipeHandsUs = -1;
   int _lastVisorUs = -1;
 
@@ -225,10 +243,14 @@ class VrDualDeviceHandFusionEngine {
   double _joystickHandConf = 0.0;
   double _joystickRightPinch = 0.0;
   VrPinchFinger? _joystickRightActiveFinger;
+  VrHandPosture _joystickRightPosture = VrHandPosture.unknown;
+  double _joystickRightOpenness = 0.5;
   vm.Vector3? _joystickLeftRaw;
   double _joystickLeftConf = 0.0;
   double _joystickLeftPinch = 0.0;
   VrPinchFinger? _joystickLeftActiveFinger;
+  VrHandPosture _joystickLeftPosture = VrHandPosture.unknown;
+  double _joystickLeftOpenness = 0.5;
   bool _joystickUsesMediaPipe21 = false;
   String _joystickRole = 'front_upper';
   int _lastJoystickUs = -1;
@@ -338,6 +360,9 @@ class VrDualDeviceHandFusionEngine {
       _visorLeftActiveFinger = left.dominantPinchFinger;
       _visorLeftPinch = left.maxPinchStrength;
       _visorLeftLandmarks21 = left.landmarks;
+      final leftGesture = left.classifyPosture();
+      _visorLeftPosture = leftGesture.posture;
+      _visorLeftOpenness = leftGesture.openness;
     } else {
       _visorLeftRaw = null;
       _visorLeftPinchTipRaw = null;
@@ -347,6 +372,8 @@ class VrDualDeviceHandFusionEngine {
       _visorLeftActiveFinger = null;
       _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
       _visorLeftLandmarks21 = null;
+      _visorLeftPosture = VrHandPosture.unknown;
+      _visorLeftOpenness = 0.5;
     }
 
     if (right != null) {
@@ -373,6 +400,9 @@ class VrDualDeviceHandFusionEngine {
       _visorRightActiveFinger = right.dominantPinchFinger;
       _visorRightPinch = right.maxPinchStrength;
       _visorRightLandmarks21 = right.landmarks;
+      final rightGesture = right.classifyPosture();
+      _visorRightPosture = rightGesture.posture;
+      _visorRightOpenness = rightGesture.openness;
     } else {
       _visorRightRaw = null;
       _visorRightPinchTipRaw = null;
@@ -382,6 +412,8 @@ class VrDualDeviceHandFusionEngine {
       _visorRightActiveFinger = null;
       _visorRightFingerStrengths = const <VrPinchFinger, double>{};
       _visorRightLandmarks21 = null;
+      _visorRightPosture = VrHandPosture.unknown;
+      _visorRightOpenness = 0.5;
     }
   }
 
@@ -519,11 +551,15 @@ class VrDualDeviceHandFusionEngine {
     double? rightDepthMeters,
     double rightPinchStrength = 0.0,
     String? rightPinchFinger,
+    String? rightGesture,
+    double? rightOpenness,
     vm.Vector2? leftUv,
     double leftConfidence = 0.0,
     double? leftDepthMeters,
     double leftPinchStrength = 0.0,
     String? leftPinchFinger,
+    String? leftGesture,
+    double? leftOpenness,
     double? acousticRangeMeters,
   }) {
     _lastJoystickUs = timestampMicros;
@@ -554,11 +590,18 @@ class VrDualDeviceHandFusionEngine {
       _joystickHandConf = rightConfidence.clamp(0.0, 1.0);
       _joystickRightPinch = rightPinchStrength.clamp(0.0, 1.0);
       _joystickRightActiveFinger = _parsePinchFingerName(rightPinchFinger);
+      _joystickRightPosture = VrHandPosture.tryParse(rightGesture);
+      _joystickRightOpenness =
+          (rightOpenness != null && rightOpenness.isFinite)
+              ? rightOpenness.clamp(0.0, 1.0)
+              : 0.5;
     } else {
       _joystickHandRaw = null;
       _joystickHandConf = 0.0;
       _joystickRightPinch = 0.0;
       _joystickRightActiveFinger = null;
+      _joystickRightPosture = VrHandPosture.unknown;
+      _joystickRightOpenness = 0.5;
     }
 
     if (leftUv != null && leftConfidence >= 0.25) {
@@ -569,11 +612,18 @@ class VrDualDeviceHandFusionEngine {
       _joystickLeftConf = leftConfidence.clamp(0.0, 1.0);
       _joystickLeftPinch = leftPinchStrength.clamp(0.0, 1.0);
       _joystickLeftActiveFinger = _parsePinchFingerName(leftPinchFinger);
+      _joystickLeftPosture = VrHandPosture.tryParse(leftGesture);
+      _joystickLeftOpenness =
+          (leftOpenness != null && leftOpenness.isFinite)
+              ? leftOpenness.clamp(0.0, 1.0)
+              : 0.5;
     } else {
       _joystickLeftRaw = null;
       _joystickLeftConf = 0.0;
       _joystickLeftPinch = 0.0;
       _joystickLeftActiveFinger = null;
+      _joystickLeftPosture = VrHandPosture.unknown;
+      _joystickLeftOpenness = 0.5;
     }
   }
 
@@ -949,7 +999,54 @@ class VrDualDeviceHandFusionEngine {
       sourceLabel = 'Sin manos activas';
     }
 
-    final summaryBadge = switch (fusionMode) {
+    VrHandPosture fusePosture(
+      VrHandPosture visorP,
+      bool hasVisorHand,
+      VrHandPosture joyP,
+      bool hasJoyHand,
+      double pinch,
+    ) {
+      if (pinch >= 0.68) return VrHandPosture.pinch;
+      if (hasVisorHand && visorP != VrHandPosture.unknown) return visorP;
+      if (hasJoyHand && joyP != VrHandPosture.unknown) return joyP;
+      return VrHandPosture.unknown;
+    }
+
+    final fusedLeftPosture = fusePosture(
+      _visorLeftPosture,
+      visorLeft != null,
+      _joystickLeftPosture,
+      joyLeft != null,
+      leftFused?.pinch ?? 0.0,
+    );
+    final fusedRightPosture = fusePosture(
+      _visorRightPosture,
+      visorRight != null,
+      _joystickRightPosture,
+      joyRight != null,
+      rightFused?.pinch ?? 0.0,
+    );
+    final fusedLeftOpenness = visorLeft != null && joyLeft != null
+        ? (_visorLeftOpenness * 0.6 + _joystickLeftOpenness * 0.4)
+        : (visorLeft != null
+              ? _visorLeftOpenness
+              : (joyLeft != null ? _joystickLeftOpenness : 0.5));
+    final fusedRightOpenness = visorRight != null && joyRight != null
+        ? (_visorRightOpenness * 0.6 + _joystickRightOpenness * 0.4)
+        : (visorRight != null
+              ? _visorRightOpenness
+              : (joyRight != null ? _joystickRightOpenness : 0.5));
+
+    final gestureTags = <String>[
+      if (leftFused != null && fusedLeftPosture != VrHandPosture.unknown)
+        'I:${fusedLeftPosture.emoji}',
+      if (rightFused != null && fusedRightPosture != VrHandPosture.unknown)
+        'D:${fusedRightPosture.emoji}',
+    ];
+    final gestureSuffix =
+        gestureTags.isNotEmpty ? ' · ${gestureTags.join(' ')}' : '';
+
+    final baseSummaryBadge = switch (fusionMode) {
       'tri_camera_3d' =>
         'Tri-Cámara Visor+Joystick+PC · Coincidencia ${agreementPct ?? 100}%'
             '${agreementMeters != null ? ' (Δ ${(agreementMeters * 100).round()} cm)' : ''}',
@@ -968,10 +1065,11 @@ class VrDualDeviceHandFusionEngine {
             : 'Solo Visor Estándar ${_visorProfile.horizontalFovDeg.round()}°',
       'pc_only' => 'Solo Estación Faro PC (manos fuera de FOV Visor)',
       'joystick_only' => _joystickUsesMediaPipe21
-          ? 'Solo Cámara Joystick 21 pts (manos abajo)'
-          : 'Solo Cámara Joystick 2D (fuera de FOV Visor)',
+          ? 'Joystick 2D · 21 pts (manos abajo)'
+          : 'Joystick 2D (fuera de FOV Visor)',
       _ => 'Sin manos activas en cámaras 2D',
     };
+    final summaryBadge = '$baseSummaryBadge$gestureSuffix';
 
     _latestComparison = VrDualDeviceHandComparison(
       visorProfile: _visorProfile,
@@ -993,6 +1091,14 @@ class VrDualDeviceHandFusionEngine {
       activeFusionMode: fusionMode,
       summaryBadge: summaryBadge,
       timestampMicros: nowMicros,
+      fusedLeftPosture: fusedLeftPosture,
+      fusedRightPosture: fusedRightPosture,
+      joystickLeftPosture: joyLeft != null
+          ? _joystickLeftPosture
+          : VrHandPosture.unknown,
+      joystickRightPosture: joyRight != null
+          ? _joystickRightPosture
+          : VrHandPosture.unknown,
     );
 
     if (leftFused == null && rightFused == null) return null;
@@ -1022,6 +1128,8 @@ class VrDualDeviceHandFusionEngine {
               raised: leftFused.raised,
               pinchStrength: leftFused.pinch,
               activePinchFinger: leftFused.activeFinger,
+              posture: fusedLeftPosture,
+              openness: fusedLeftOpenness,
               fingerPinchStrengths: leftFused.fingerStrengths,
               landmarks21Normalized: visorLeft != null
                   ? _visorLeftLandmarks21
@@ -1037,6 +1145,8 @@ class VrDualDeviceHandFusionEngine {
               raised: rightFused.raised,
               pinchStrength: rightFused.pinch,
               activePinchFinger: rightFused.activeFinger,
+              posture: fusedRightPosture,
+              openness: fusedRightOpenness,
               fingerPinchStrengths: rightFused.fingerStrengths,
               landmarks21Normalized: visorRight != null
                   ? _visorRightLandmarks21
@@ -1068,6 +1178,14 @@ class VrDualDeviceHandFusionEngine {
     _joystickLeftPinch = 0.0;
     _joystickRightActiveFinger = null;
     _joystickLeftActiveFinger = null;
+    _joystickRightPosture = VrHandPosture.unknown;
+    _joystickLeftPosture = VrHandPosture.unknown;
+    _joystickRightOpenness = 0.5;
+    _joystickLeftOpenness = 0.5;
+    _visorLeftPosture = VrHandPosture.unknown;
+    _visorRightPosture = VrHandPosture.unknown;
+    _visorLeftOpenness = 0.5;
+    _visorRightOpenness = 0.5;
     _joystickUsesMediaPipe21 = false;
     _joystickToVisorOffset.setZero();
     _hasJoystickAlignment = false;
