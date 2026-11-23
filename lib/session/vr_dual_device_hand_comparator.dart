@@ -234,6 +234,8 @@ class VrDualDeviceHandFusionEngine {
       const <VrPinchFinger, double>{};
   List<vm.Vector3>? _visorLeftLandmarks21;
   List<vm.Vector3>? _visorRightLandmarks21;
+  List<vm.Vector3>? _visorLeftWorldLandmarks21;
+  List<vm.Vector3>? _visorRightWorldLandmarks21;
   VrHandPosture _visorLeftPosture = VrHandPosture.unknown;
   VrHandPosture _visorRightPosture = VrHandPosture.unknown;
   double _visorLeftOpenness = 0.5;
@@ -366,6 +368,7 @@ class VrDualDeviceHandFusionEngine {
       _visorLeftActiveFinger = left.dominantPinchFinger;
       _visorLeftPinch = left.maxPinchStrength;
       _visorLeftLandmarks21 = left.landmarks;
+      _visorLeftWorldLandmarks21 = left.worldLandmarks;
       final leftGesture = left.classifyPosture();
       _visorLeftPosture = leftGesture.posture;
       _visorLeftOpenness = leftGesture.openness;
@@ -378,6 +381,7 @@ class VrDualDeviceHandFusionEngine {
       _visorLeftActiveFinger = null;
       _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
       _visorLeftLandmarks21 = null;
+      _visorLeftWorldLandmarks21 = null;
       _visorLeftPosture = VrHandPosture.unknown;
       _visorLeftOpenness = 0.5;
     }
@@ -406,6 +410,7 @@ class VrDualDeviceHandFusionEngine {
       _visorRightActiveFinger = right.dominantPinchFinger;
       _visorRightPinch = right.maxPinchStrength;
       _visorRightLandmarks21 = right.landmarks;
+      _visorRightWorldLandmarks21 = right.worldLandmarks;
       final rightGesture = right.classifyPosture();
       _visorRightPosture = rightGesture.posture;
       _visorRightOpenness = rightGesture.openness;
@@ -418,6 +423,7 @@ class VrDualDeviceHandFusionEngine {
       _visorRightActiveFinger = null;
       _visorRightFingerStrengths = const <VrPinchFinger, double>{};
       _visorRightLandmarks21 = null;
+      _visorRightWorldLandmarks21 = null;
       _visorRightPosture = VrHandPosture.unknown;
       _visorRightOpenness = 0.5;
     }
@@ -460,6 +466,7 @@ class VrDualDeviceHandFusionEngine {
       _visorLeftActiveFinger = null;
       _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
       _visorLeftLandmarks21 = null;
+      _visorLeftWorldLandmarks21 = null;
     } else {
       _visorLeftRaw = null;
       _visorLeftConf = 0.0;
@@ -467,6 +474,7 @@ class VrDualDeviceHandFusionEngine {
       _visorLeftActiveFinger = null;
       _visorLeftFingerStrengths = const <VrPinchFinger, double>{};
       _visorLeftLandmarks21 = null;
+      _visorLeftWorldLandmarks21 = null;
     }
 
     if (rightUv != null && rightConfidence >= 0.25) {
@@ -480,6 +488,7 @@ class VrDualDeviceHandFusionEngine {
       _visorRightActiveFinger = null;
       _visorRightFingerStrengths = const <VrPinchFinger, double>{};
       _visorRightLandmarks21 = null;
+      _visorRightWorldLandmarks21 = null;
     } else {
       _visorRightRaw = null;
       _visorRightConf = 0.0;
@@ -487,6 +496,7 @@ class VrDualDeviceHandFusionEngine {
       _visorRightActiveFinger = null;
       _visorRightFingerStrengths = const <VrPinchFinger, double>{};
       _visorRightLandmarks21 = null;
+      _visorRightWorldLandmarks21 = null;
     }
   }
 
@@ -1186,6 +1196,9 @@ class VrDualDeviceHandFusionEngine {
               landmarks21Normalized: visorLeft != null
                   ? _visorLeftLandmarks21
                   : null,
+              worldLandmarks21: visorLeft != null
+                  ? _visorLeftWorldLandmarks21
+                  : null,
               multiViewMudraObservations: <VrCompactMudraSample>[
                 if (joyLeft != null && _joystickLeftMudra != null)
                   _joystickLeftMudra!,
@@ -1207,6 +1220,9 @@ class VrDualDeviceHandFusionEngine {
               fingerPinchStrengths: rightFused.fingerStrengths,
               landmarks21Normalized: visorRight != null
                   ? _visorRightLandmarks21
+                  : null,
+              worldLandmarks21: visorRight != null
+                  ? _visorRightWorldLandmarks21
                   : null,
               multiViewMudraObservations: <VrCompactMudraSample>[
                 if (joyRight != null && _joystickRightMudra != null)
@@ -1277,6 +1293,8 @@ class VrDualDeviceHandFusionEngine {
     _visorRightFingerStrengths = const <VrPinchFinger, double>{};
     _visorLeftLandmarks21 = null;
     _visorRightLandmarks21 = null;
+    _visorLeftWorldLandmarks21 = null;
+    _visorRightWorldLandmarks21 = null;
     _lastMediaPipeHandsUs = -1;
     _lastVisorUs = -1;
     _lastJoystickUs = -1;
