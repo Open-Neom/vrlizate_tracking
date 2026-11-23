@@ -5,6 +5,8 @@ import 'package:vrlizate/vrlizate.dart'
     show
         ControllerHand,
         OneEuroFilter,
+        VrCompactMudraSample,
+        VrEMudraCameraRole,
         VrHandLandmarks21,
         VrHandLandmarks21GestureExt,
         VrHandPosture,
@@ -271,6 +273,10 @@ class VrDualDeviceHandFusionEngine {
       const <VrPinchFinger, double>{};
   Map<VrPinchFinger, double> _pcRightFingerStrengths =
       const <VrPinchFinger, double>{};
+  VrCompactMudraSample? _joystickLeftMudra;
+  VrCompactMudraSample? _joystickRightMudra;
+  VrCompactMudraSample? _pcLeftMudra;
+  VrCompactMudraSample? _pcRightMudra;
   int _lastPcUs = -1;
 
   VrDualDeviceHandComparison? _latestComparison;
@@ -553,6 +559,7 @@ class VrDualDeviceHandFusionEngine {
     String? rightPinchFinger,
     String? rightGesture,
     double? rightOpenness,
+    String? rightMudraWire,
     vm.Vector2? leftUv,
     double leftConfidence = 0.0,
     double? leftDepthMeters,
@@ -560,6 +567,7 @@ class VrDualDeviceHandFusionEngine {
     String? leftPinchFinger,
     String? leftGesture,
     double? leftOpenness,
+    String? leftMudraWire,
     double? acousticRangeMeters,
   }) {
     _lastJoystickUs = timestampMicros;
@@ -595,6 +603,22 @@ class VrDualDeviceHandFusionEngine {
           (rightOpenness != null && rightOpenness.isFinite)
               ? rightOpenness.clamp(0.0, 1.0)
               : 0.5;
+      _joystickRightMudra =
+          VrCompactMudraSample.tryParseWire(
+            rightMudraWire,
+            roleOverride: VrEMudraCameraRole.joystickUpward,
+          ) ??
+          VrCompactMudraSample.fromCoarsePose(
+            hand: ControllerHand.right,
+            cameraRole: VrEMudraCameraRole.joystickUpward,
+            confidence: _joystickHandConf,
+            posture: _joystickRightPosture,
+            openness: _joystickRightOpenness,
+            isPinching: _joystickRightPinch >= 0.68,
+            palmX: rightUv.x,
+            palmY: rightUv.y,
+            palmDepthMeters: resolveDepth(rightDepthMeters),
+          );
     } else {
       _joystickHandRaw = null;
       _joystickHandConf = 0.0;
@@ -602,6 +626,7 @@ class VrDualDeviceHandFusionEngine {
       _joystickRightActiveFinger = null;
       _joystickRightPosture = VrHandPosture.unknown;
       _joystickRightOpenness = 0.5;
+      _joystickRightMudra = null;
     }
 
     if (leftUv != null && leftConfidence >= 0.25) {
@@ -617,6 +642,22 @@ class VrDualDeviceHandFusionEngine {
           (leftOpenness != null && leftOpenness.isFinite)
               ? leftOpenness.clamp(0.0, 1.0)
               : 0.5;
+      _joystickLeftMudra =
+          VrCompactMudraSample.tryParseWire(
+            leftMudraWire,
+            roleOverride: VrEMudraCameraRole.joystickUpward,
+          ) ??
+          VrCompactMudraSample.fromCoarsePose(
+            hand: ControllerHand.left,
+            cameraRole: VrEMudraCameraRole.joystickUpward,
+            confidence: _joystickLeftConf,
+            posture: _joystickLeftPosture,
+            openness: _joystickLeftOpenness,
+            isPinching: _joystickLeftPinch >= 0.68,
+            palmX: leftUv.x,
+            palmY: leftUv.y,
+            palmDepthMeters: resolveDepth(leftDepthMeters),
+          );
     } else {
       _joystickLeftRaw = null;
       _joystickLeftConf = 0.0;
@@ -624,6 +665,7 @@ class VrDualDeviceHandFusionEngine {
       _joystickLeftActiveFinger = null;
       _joystickLeftPosture = VrHandPosture.unknown;
       _joystickLeftOpenness = 0.5;
+      _joystickLeftMudra = null;
     }
   }
 
@@ -647,6 +689,8 @@ class VrDualDeviceHandFusionEngine {
       _pcRightActiveFinger = null;
       _pcLeftFingerStrengths = const <VrPinchFinger, double>{};
       _pcRightFingerStrengths = const <VrPinchFinger, double>{};
+      _pcLeftMudra = null;
+      _pcRightMudra = null;
       return;
     }
     _lastPcUs = timestampMicros;
@@ -658,6 +702,9 @@ class VrDualDeviceHandFusionEngine {
       _pcLeftPinch = l.maxPinchStrength;
       _pcLeftActiveFinger = l.activePinchFinger;
       _pcLeftFingerStrengths = l.resolvedFingerStrengths;
+      _pcLeftMudra = l.multiViewMudraObservations.isNotEmpty
+          ? l.multiViewMudraObservations.first
+          : null;
     } else {
       _pcLeftRaw = null;
       _pcLeftConf = 0.0;
@@ -665,6 +712,7 @@ class VrDualDeviceHandFusionEngine {
       _pcLeftPinch = 0.0;
       _pcLeftActiveFinger = null;
       _pcLeftFingerStrengths = const <VrPinchFinger, double>{};
+      _pcLeftMudra = null;
     }
 
     final r = beaconHands.right;
@@ -675,9 +723,13 @@ class VrDualDeviceHandFusionEngine {
       _pcRightPinch = r.maxPinchStrength;
       _pcRightActiveFinger = r.activePinchFinger;
       _pcRightFingerStrengths = r.resolvedFingerStrengths;
+      _pcRightMudra = r.multiViewMudraObservations.isNotEmpty
+          ? r.multiViewMudraObservations.first
+          : null;
     } else {
       _pcRightRaw = null;
       _pcRightConf = 0.0;
+      _pcRightMudra = null;
       _pcRightRaised = false;
       _pcRightPinch = 0.0;
       _pcRightActiveFinger = null;
@@ -1134,6 +1186,11 @@ class VrDualDeviceHandFusionEngine {
               landmarks21Normalized: visorLeft != null
                   ? _visorLeftLandmarks21
                   : null,
+              multiViewMudraObservations: <VrCompactMudraSample>[
+                if (joyLeft != null && _joystickLeftMudra != null)
+                  _joystickLeftMudra!,
+                if (pcLeft != null && _pcLeftMudra != null) _pcLeftMudra!,
+              ],
             ),
       right: rightFused == null
           ? null
@@ -1151,6 +1208,11 @@ class VrDualDeviceHandFusionEngine {
               landmarks21Normalized: visorRight != null
                   ? _visorRightLandmarks21
                   : null,
+              multiViewMudraObservations: <VrCompactMudraSample>[
+                if (joyRight != null && _joystickRightMudra != null)
+                  _joystickRightMudra!,
+                if (pcRight != null && _pcRightMudra != null) _pcRightMudra!,
+              ],
             ),
       timestampMicros: nowMicros,
       sourceLabel: effectiveSourceLabel,
@@ -1162,6 +1224,10 @@ class VrDualDeviceHandFusionEngine {
     _rightFilter.reset();
     _leftPinchTipFilter.reset();
     _rightPinchTipFilter.reset();
+    _joystickLeftMudra = null;
+    _joystickRightMudra = null;
+    _pcLeftMudra = null;
+    _pcRightMudra = null;
     _visorLeftRaw = null;
     _visorRightRaw = null;
     _visorLeftPinchTipRaw = null;

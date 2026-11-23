@@ -596,6 +596,8 @@ class VrTriNodeDepthSolution {
     this.estimatedUserIpdMeters,
     this.facialExpression = VrFacialExpression.neutral,
     this.facialConfidence = 0.0,
+    this.leftMudraWire,
+    this.rightMudraWire,
   }) : _visorRoomPosition = visorRoomPosition.clone(),
        _joystickRoomPosition = joystickRoomPosition.clone(),
        _leftHandRelHead = leftHandRelHead.clone(),
@@ -656,6 +658,10 @@ class VrTriNodeDepthSolution {
   final VrFacialExpression facialExpression;
   final double facialConfidence;
 
+  /// Optional compact 5-digit eMudra wire strings streamed from Desktop Faro (`C_PC`).
+  final String? leftMudraWire;
+  final String? rightMudraWire;
+
   vm.Vector3 get visorRoomPosition => _visorRoomPosition.clone();
   vm.Vector3 get joystickRoomPosition => _joystickRoomPosition.clone();
   vm.Vector3 get leftHandRelHead => _leftHandRelHead.clone();
@@ -669,6 +675,45 @@ class VrTriNodeDepthSolution {
       (activeModalitiesMask & modalitySyntheticAssist) != 0;
   bool get hasLeftHandObservation => leftHandConfidence >= 0.25;
   bool get hasRightHandObservation => rightHandConfidence >= 0.25;
+
+  VrCompactMudraSample _buildDesktopMudraSample({
+    required ControllerHand hand,
+    required String? wire,
+    required double confidence,
+    required vm.Vector3 relHead,
+    required double pinchStrength,
+  }) {
+    final parsed = VrCompactMudraSample.tryParseWire(
+      wire,
+      roleOverride: VrEMudraCameraRole.desktopFaro,
+    );
+    if (parsed != null) return parsed;
+    final depth = (-relHead.z).abs().clamp(0.25, 1.80);
+    final palmX = (0.5 + relHead.x / (depth * 1.4)).clamp(0.05, 0.95);
+    final palmY = (0.5 - relHead.y / (depth * 1.2)).clamp(0.05, 0.95);
+    final isPinch =
+        pinchStrength >= 0.65 ||
+        (hand == ControllerHand.left &&
+            gesture == VrBeaconHandGesture.leftPinch) ||
+        (hand == ControllerHand.right &&
+            gesture == VrBeaconHandGesture.rightPinch);
+    final coarsePosture = isPinch
+        ? VrHandPosture.pinch
+        : (gesture == VrBeaconHandGesture.wave ||
+                  gesture == VrBeaconHandGesture.bothRaised
+              ? VrHandPosture.openPalm
+              : VrHandPosture.unknown);
+    return VrCompactMudraSample.fromCoarsePose(
+      hand: hand,
+      cameraRole: VrEMudraCameraRole.desktopFaro,
+      confidence: confidence,
+      posture: coarsePosture,
+      isPinching: isPinch,
+      palmX: palmX,
+      palmY: palmY,
+      palmDepthMeters: depth,
+    );
+  }
 
   VrTrackedHandsSnapshot toTrackedHandsSnapshot() => VrTrackedHandsSnapshot(
     timestampMicros: timestampMicros,
@@ -690,6 +735,15 @@ class VrTriNodeDepthSolution {
                     leftActivePinchFinger: leftPinchStrength,
                   }
                 : const <VrPinchFinger, double>{},
+            multiViewMudraObservations: <VrCompactMudraSample>[
+              _buildDesktopMudraSample(
+                hand: ControllerHand.left,
+                wire: leftMudraWire,
+                confidence: leftHandConfidence,
+                relHead: _leftHandRelHead,
+                pinchStrength: leftPinchStrength,
+              ),
+            ],
           )
         : null,
     right: rightHandConfidence >= 0.25
@@ -709,6 +763,15 @@ class VrTriNodeDepthSolution {
                     rightActivePinchFinger: rightPinchStrength,
                   }
                 : const <VrPinchFinger, double>{},
+            multiViewMudraObservations: <VrCompactMudraSample>[
+              _buildDesktopMudraSample(
+                hand: ControllerHand.right,
+                wire: rightMudraWire,
+                confidence: rightHandConfidence,
+                relHead: _rightHandRelHead,
+                pinchStrength: rightPinchStrength,
+              ),
+            ],
           )
         : null,
   );
