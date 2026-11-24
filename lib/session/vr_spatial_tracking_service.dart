@@ -834,13 +834,11 @@ class VrSpatialTrackingService extends ChangeNotifier
     // 2. Live Tri-Camera Hand & 4-Finger Pinch Fusion (Visor C1 + Joystick C3
     //    + Desktop Faro C_PC) with outlier rejection, online alignment,
     //    anti-occlusion pinch voting, and zero-cut 360° handoff.
-    final extPinch =
-        _latestEMudraState.activeMudra == VrCanonicalEMudra.gyanConfirm
-        ? 0.90
-        : 0.0;
+    //    NOTE: Never inject un-gated legacy VrEMudraEngine pinch overrides here;
+    //    vrlizate_mudras (Dhyana Gate + Micro-MLP no_gesture veto) is the single
+    //    authority for eMudra actions.
     final fused = dualHandFusion.sampleFusedHands(
       nowMicros: _nowUs,
-      externalPinchStrength: extPinch,
     );
     if (fused != null && fused.hasTrackedHand) {
       final tagged = VrTrackedHandsSnapshot(
@@ -894,7 +892,7 @@ class VrSpatialTrackingService extends ChangeNotifier
           palmDepthMeters: estDepth,
           confidence: conf,
           raised: uv.y < 0.62,
-          pinchStrength: extPinch,
+          pinchStrength: 0.0,
         ),
         timestampMicros: _nowUs,
         sourceLabel: visorConfirmed
@@ -3034,9 +3032,9 @@ class VrSpatialTrackingService extends ChangeNotifier
           parsedHands.add(hand);
         }
       }
-      if (parsedHands.isNotEmpty) {
-        _onVisorHandsDetected(parsedHands, _nowUs);
-      }
+      // Always forward even empty lists so the 180 ms kinematic FOV-edge
+      // infiller bridges short dropouts and clears promptly after expiry.
+      _onVisorHandsDetected(parsedHands, _nowUs);
     }
     final rawPlanes = raw['planes'];
     if (rawPlanes is List) {

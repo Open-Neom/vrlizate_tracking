@@ -291,5 +291,74 @@ void main() {
       expect(snap!.right!.palmDepthMeters, closeTo(0.38, 0.10));
       expect(snap.right!.worldLandmarks21, isNotNull);
     });
+
+    test(
+      'P0-1: empty visor hands triggers 180 ms infill with pinch decay, expires cleanly, and reset() clears solver',
+      () {
+        final fusion = VrDualDeviceHandFusionEngine();
+        final world = _buildMetricHand();
+        // Build an anatomically plausible thumb-index pinch (valid bone lengths)
+        // where thumb tip (4) and index tip (8) meet cleanly in front of palm.
+        final p = 0.090;
+        world[2] = vm.Vector3(0.42 * p, -0.50 * p, -0.10 * p);
+        world[3] = vm.Vector3(0.36 * p, -0.78 * p, -0.22 * p);
+        world[4] = vm.Vector3(0.28 * p, -1.04 * p, -0.32 * p);
+        world[6] = vm.Vector3(0.28 * p, -1.26 * p, -0.26 * p);
+        world[7] = vm.Vector3(0.28 * p, -1.16 * p, -0.34 * p);
+        world[8] = vm.Vector3(0.28 * p, -1.05 * p, -0.32 * p);
+        final norm = _toNormalized(world);
+
+        final hand = VrHandLandmarks21(
+          hand: ControllerHand.right,
+          landmarks: norm,
+          worldLandmarks: world,
+          confidence: 0.92,
+          timestampMicros: 100000,
+        );
+        fusion.updateVisorLandmarkedHands(
+          timestampMicros: 100000,
+          hands: [hand],
+        );
+        final active = fusion.sampleFusedHands(nowMicros: 100000);
+        expect(active?.right, isNotNull);
+        final initialPinch = active!.right!.pinchStrength;
+        expect(initialPinch, greaterThan(0.75));
+        expect(fusion.hasInfilledHand, isFalse);
+
+        // Empty list 60 ms later (simulating ARCore unified empty hands frame):
+        // infiller activates and decays pinch strength smoothly.
+        fusion.updateVisorLandmarkedHands(
+          timestampMicros: 160000,
+          hands: const [],
+        );
+        expect(fusion.hasInfilledHand, isTrue);
+        final infilled = fusion.sampleFusedHands(nowMicros: 160000);
+        expect(infilled?.right, isNotNull);
+        expect(infilled!.right!.pinchStrength, lessThan(initialPinch));
+
+        // 240 ms after last real observation (> 180 ms): infiller expires cleanly.
+        fusion.updateVisorLandmarkedHands(
+          timestampMicros: 340000,
+          hands: const [],
+        );
+        expect(fusion.hasInfilledHand, isFalse);
+        expect(fusion.sampleFusedHands(nowMicros: 340000), isNull);
+
+        // Re-seed and verify reset() wipes kinematicSolver state too!
+        fusion.updateVisorLandmarkedHands(
+          timestampMicros: 400000,
+          hands: [hand],
+        );
+        fusion.reset();
+        expect(fusion.hasInfilledHand, isFalse);
+        expect(
+          fusion.kinematicSolver.infillIfDropout(
+            hand: ControllerHand.right,
+            nowMicros: 450000,
+          ),
+          isNull,
+        );
+      },
+    );
   });
 }

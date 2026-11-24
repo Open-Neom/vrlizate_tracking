@@ -463,6 +463,15 @@ class VrDualDeviceHandFusionEngine {
         _visorLeftPinchTipRaw = infilled.pinchTipHeadRelativeMeters;
         _visorLeftInfilled = true;
         _visorLeftConf = infilled.confidence;
+        // Smoothly decay pinch strength during brief dropout infill so a lost
+        // hand never stays stuck at 100 % pinch.
+        _visorLeftPinch *= 0.65;
+        if (_visorLeftFingerStrengths.isNotEmpty) {
+          _visorLeftFingerStrengths = <VrPinchFinger, double>{
+            for (final e in _visorLeftFingerStrengths.entries)
+              e.key: (e.value * 0.65).clamp(0.0, 1.0),
+          };
+        }
         _visorLeftLandmarks21 = infilled.landmarks21Normalized;
         _visorLeftWorldLandmarks21 = infilled.worldLandmarks21;
       } else {
@@ -556,6 +565,13 @@ class VrDualDeviceHandFusionEngine {
         _visorRightPinchTipRaw = infilled.pinchTipHeadRelativeMeters;
         _visorRightInfilled = true;
         _visorRightConf = infilled.confidence;
+        _visorRightPinch *= 0.65;
+        if (_visorRightFingerStrengths.isNotEmpty) {
+          _visorRightFingerStrengths = <VrPinchFinger, double>{
+            for (final e in _visorRightFingerStrengths.entries)
+              e.key: (e.value * 0.65).clamp(0.0, 1.0),
+          };
+        }
         _visorRightLandmarks21 = infilled.landmarks21Normalized;
         _visorRightWorldLandmarks21 = infilled.worldLandmarks21;
       } else {
@@ -949,6 +965,7 @@ class VrDualDeviceHandFusionEngine {
     required double joyPinch,
     required VrPinchFinger? joyFinger,
     required double externalPinch,
+    bool visorAlreadyKinematicFiltered = false,
   }) {
     final obs = <({String id, vm.Vector3 pos, double weight, double conf})>[];
     if (visorPos != null) {
@@ -1011,7 +1028,15 @@ class VrDualDeviceHandFusionEngine {
       if (o.conf > maxConf) maxConf = o.conf;
     }
     blended.scale(1.0 / math.max(1e-4, sumW));
-    final smoothed = filter.filter(blended, nowTime);
+    // Avoid cascading a second One-Euro pass when 1D visor 21-pt landmarks
+    // were already stabilized by VrHandKinematicSolver's world-space One-Euro.
+    final singlePreFilteredVisor =
+        visorAlreadyKinematicFiltered &&
+        activeObs.length == 1 &&
+        activeObs.first.id == 'visor';
+    final smoothed = singlePreFilteredVisor
+        ? blended.clone()
+        : filter.filter(blended, nowTime);
     final multiCamBoost = activeObs.length > 1
         ? 0.05 * (activeObs.length - 1)
         : 0.0;
@@ -1141,6 +1166,8 @@ class VrDualDeviceHandFusionEngine {
       joyPinch: _joystickLeftPinch,
       joyFinger: _joystickLeftActiveFinger,
       externalPinch: 0.0,
+      visorAlreadyKinematicFiltered:
+          visorLeft != null && _visorLeftLandmarks21 != null,
     );
 
     final rightFused = _fuseSingleHand(
@@ -1162,6 +1189,8 @@ class VrDualDeviceHandFusionEngine {
       joyPinch: _joystickRightPinch,
       joyFinger: _joystickRightActiveFinger,
       externalPinch: externalPinchStrength.clamp(0.0, 1.0),
+      visorAlreadyKinematicFiltered:
+          visorRight != null && _visorRightLandmarks21 != null,
     );
 
     final hasVisor = visorLeft != null || visorRight != null;
@@ -1332,11 +1361,17 @@ class VrDualDeviceHandFusionEngine {
     final effectiveSourceLabel = mpActive && !sourceLabel.contains('21 pts')
         ? '$sourceLabel · 21 pts'
         : sourceLabel;
+    // Pinch tips from 21-pt Visor landmarks already went through
+    // kinematicSolver.worldPinchFilter; avoid a second One-Euro cascade.
     final leftPinchTip = visorFresh && _visorLeftPinchTipRaw != null
-        ? _leftPinchTipFilter.filter(_visorLeftPinchTipRaw!, nowTime)
+        ? (_visorLeftLandmarks21 != null
+              ? _visorLeftPinchTipRaw!.clone()
+              : _leftPinchTipFilter.filter(_visorLeftPinchTipRaw!, nowTime))
         : leftFused?.pos;
     final rightPinchTip = visorFresh && _visorRightPinchTipRaw != null
-        ? _rightPinchTipFilter.filter(_visorRightPinchTipRaw!, nowTime)
+        ? (_visorRightLandmarks21 != null
+              ? _visorRightPinchTipRaw!.clone()
+              : _rightPinchTipFilter.filter(_visorRightPinchTipRaw!, nowTime))
         : rightFused?.pos;
 
     return VrTrackedHandsSnapshot(
@@ -1400,6 +1435,11 @@ class VrDualDeviceHandFusionEngine {
     _rightFilter.reset();
     _leftPinchTipFilter.reset();
     _rightPinchTipFilter.reset();
+    kinematicSolver.reset();
+    _visorLeftInfilled = false;
+    _visorRightInfilled = false;
+    _lastHeadPos = null;
+    _lastHeadOrientation = null;
     _joystickLeftMudra = null;
     _joystickRightMudra = null;
     _pcLeftMudra = null;
