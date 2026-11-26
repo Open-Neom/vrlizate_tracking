@@ -6,7 +6,7 @@ Multi-camera 6DoF optical fiducial PnP tracking, **Estación Faro** 3-device spa
 
 - **Clean-Room Optical Fiducial & PnP Pose (`VrVisualMarkerPoseSolver`, `VrMarkerOrientationResolver`, `VrVisualTrackingSession`):** Homography + iterative Gauss-Newton PnP refinement, Savitzky-Golay velocity estimation, Huber IRLS multi-view triangulation, and One-Euro filtering in pure Dart.
 - **Estación Faro (`VrDesktopBeaconStation`, `VrDesktopBeaconClient`, `VrTriNodeDepthSolver`):** Coordinates a personal computer as an optional 3rd spatial node and LAN relay over authenticated `VRB1` UDP (`dart:io`).
-- **Optical Passthrough & Tri-Camera Inspector (`VrPassthroughCameraFeed`, `VrSpatialTrackingService`, `VrTriCameraLiveInspectorCard`, `VrStereoSpatialInspectorHud`):** Dual-lens / tri-camera optical curtain, calibration, and stereoscopic diagnostic HUDs.
+- **Optical Passthrough, Unified ARCore MR & 3-Camera Hand Fusion (`VrPassthroughCameraFeed`, `VrSpatialTrackingService`, `VrDualDeviceHandFusionEngine`, `VrStereoSpatialInspectorHud`):** Unified ARCore 6DoF SLAM + Passthrough + Depth Occlusion Grid, 30 Hz MediaPipe 21-point hand landmarking with Monado-Mercury anatomical kinematics & HaWoR 180 ms dropout infill, Fisheye 120° FOV verification, Room Guardian, Air Paint, and 3-camera hand/eMudra fusion (Visor + Joystick + Desktop Faro).
 - **Device Capability Profiling (`VrDeviceProfiler`):** Catalog-backed quality tier selection and optional Android refresh-rate / Wi-Fi band inspection.
 
 ## Platform, Native Channel & Sensing Contract
