@@ -473,7 +473,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
         }
         _detectedHands = List<VrHandLandmarks21>.unmodifiable(parsed);
         _lastHandsUs = _nowUs();
-        onHandsDetected?.call(_detectedHands, _lastHandsUs);
+        onHandsDetected?.call(_detectedHands, tsUs);
       }
     }
     _pose = null;

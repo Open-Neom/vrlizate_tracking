@@ -34,6 +34,206 @@ List<vm.Vector3> _visorLandmarks({
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('render ticks and visor infill preserve each wrist capture', () {
+    final fusion = VrDualDeviceHandFusionEngine();
+    VrHandLandmarks21 hand(ControllerHand side, int stamp) => VrHandLandmarks21(
+      hand: side,
+      landmarks: _visorLandmarks(
+        cx: side == ControllerHand.left ? 0.35 : 0.65,
+        cy: 0.50,
+      ),
+      confidence: 0.95,
+      timestampMicros: stamp,
+    );
+    const start = 1000000;
+    fusion.updateVisorLandmarkedHands(
+      timestampMicros: start,
+      hands: [
+        hand(ControllerHand.left, start),
+        hand(ControllerHand.right, start),
+      ],
+    );
+    fusion.updateVisorLandmarkedHands(
+      timestampMicros: start + 40000,
+      hands: [hand(ControllerHand.right, start + 40000)],
+    );
+    for (final t in [start + 40000, start + 60000]) {
+      final hands = fusion.sampleFusedHands(nowMicros: t)!;
+      expect(hands.left!.captureTimestampMicros, start);
+      expect(hands.right!.captureTimestampMicros, start + 40000);
+    }
+  });
+
+  test('a repeated visor inference keeps its first local receipt time', () {
+    var now = 1000000;
+    final service = VrSpatialTrackingService(
+      observeLifecycle: false,
+      monotonicMicroseconds: () => now,
+    );
+    addTearDown(service.dispose);
+    final sample = VrHandLandmarks21(
+      hand: ControllerHand.right,
+      confidence: 0.95,
+      landmarks: _visorLandmarks(cx: 0.6, cy: 0.5),
+      timestampMicros: 77,
+    );
+    service.visualTracking.onHandsDetected!.call([sample], 77);
+    expect(
+      service.sampleTrackedHands()!.right!.captureTimestampMicros,
+      1000000,
+    );
+    now += 300000;
+    service.visualTracking.onHandsDetected!.call([sample], 77);
+    expect(
+      service.sampleTrackedHands()!.right!.captureTimestampMicros,
+      1000000,
+    );
+    now += 600000;
+    expect(service.sampleTrackedHands(), isNull);
+  });
+
+  test('a coarse controller frame retires its previous optical gesture', () {
+    final fusion = VrDualDeviceHandFusionEngine();
+    final uv = vm.Vector2(0.6, 0.5);
+    fusion.updateJoystickLandmarkedHands(
+      timestampMicros: 100000,
+      rightUv: uv,
+      rightConfidence: 0.95,
+      rightGesture: 'fist',
+      rightPinchStrength: 0.95,
+    );
+    expect(
+      fusion
+          .sampleFusedHands(nowMicros: 100000)!
+          .right!
+          .multiViewMudraObservations,
+      isNotEmpty,
+    );
+    fusion.updateJoystickObservation(
+      timestampMicros: 145000,
+      handUv: uv,
+      confidence: 0.75,
+    );
+    final right = fusion.sampleFusedHands(nowMicros: 150000)!.right!;
+    expect(right.multiViewMudraObservations, isEmpty);
+    expect(right.isPinching, isFalse);
+    expect(right.captureTimestampMicros, 145000);
+  });
+
+  test(
+    'one camera cannot advance another camera’s held gesture on the same wrist',
+    () {
+      final fusion = VrDualDeviceHandFusionEngine();
+      fusion.updateJoystickLandmarkedHands(
+        timestampMicros: 100000,
+        rightUv: vm.Vector2(0.6, 0.5),
+        rightConfidence: 0.95,
+      );
+      for (final t in [150000, 200000, 300000, 450000]) {
+        fusion.updateVisorObservation(
+          timestampMicros: t,
+          rightUv: vm.Vector2(0.6, 0.5),
+          rightConfidence: 0.95,
+        );
+        final right = fusion.sampleFusedHands(nowMicros: t)!.right!;
+        expect(right.captureTimestampMicros, t);
+        expect(right.holdCaptureTimestampMicros, 100000);
+      }
+    },
+  );
+
+  test('a legacy Faro position does not veto measured controller fingers', () {
+    final fusion = VrDualDeviceHandFusionEngine();
+    fusion.updateDesktopBeaconHands(
+      VrTrackedHandsSnapshot(
+        right: VrTrackedHandSample(
+          headRelativeMeters: vm.Vector3(0.12, -0.08, -0.6),
+          captureTimestampMicros: -1,
+          confidence: 0.9,
+        ),
+        timestampMicros: 100000,
+      ),
+      timestampMicros: 100000,
+    );
+    expect(
+      fusion
+          .sampleFusedHands(nowMicros: 100000)!
+          .right!
+          .holdCaptureTimestampMicros,
+      -1,
+    );
+    fusion.updateJoystickLandmarkedHands(
+      timestampMicros: 150000,
+      rightUv: vm.Vector2(0.6, 0.5),
+      rightConfidence: 0.95,
+    );
+    final right = fusion.sampleFusedHands(nowMicros: 150000)!.right!;
+    expect(fusion.latestComparison!.pcSeesRight, isTrue);
+    expect(right.holdCaptureTimestampMicros, 150000);
+    expect(right.multiViewMudraObservations, hasLength(1));
+  });
+
+  test('Faro VRB1 certifies new physical wrist captures only', () {
+    final solver = VrTriNodeDepthSolver();
+    const webcam = VrTriNodeDepthSolution.modalityWebcamAi;
+    VrDesktopVisionFrame camera(int stamp) => VrDesktopVisionFrame(
+      timestampMicros: stamp,
+      nose: const VrDesktopKeypoint2D(0.5, 0.3),
+      leftShoulder: const VrDesktopKeypoint2D(0.62, 0.45),
+      rightShoulder: const VrDesktopKeypoint2D(0.38, 0.45),
+      rightWrist: const VrDesktopKeypoint2D(0.40, 0.52),
+    );
+    final observed = solver.solve(
+      nowMicros: 100000,
+      vision: camera(100000),
+      activeModalitiesMask: webcam,
+    );
+    expect(observed.hasFreshHandCapture, isTrue);
+    final packet = VrDesktopBeaconWire.encodeBeaconState(
+      sessionKey: const [1, 2, 3],
+      solution: observed,
+    );
+    expect(packet.length, VrDesktopBeaconWire.beaconStatePacketBytes);
+    final decoded = VrDesktopBeaconWire.decodeBeaconState(
+      sessionKey: const [1, 2, 3],
+      datagram: packet,
+    )!;
+    expect(decoded.hasFreshHandCapture, isTrue);
+    final predictor = VrBeaconDeadReckoningGate()
+      ..ingestReceived(decoded, receivedAtMicros: 200000);
+    final predicted = predictor.predictAt(225000)!;
+    expect(
+      predicted.toTrackedHandsSnapshot().right!.captureTimestampMicros,
+      -1,
+    );
+    expect(
+      predicted
+          .toTrackedHandsSnapshot(rightCaptureTimestampMicros: 200000)
+          .right!
+          .captureTimestampMicros,
+      200000,
+    );
+    final repeated = solver.solve(
+      nowMicros: 140000,
+      vision: camera(100000),
+      activeModalitiesMask: webcam,
+    );
+    expect(repeated.hasFreshHandCapture, isFalse);
+    final synthetic = solver.solve(
+      nowMicros: 170000,
+      vision: camera(170000),
+      activeModalitiesMask:
+          webcam | VrTriNodeDepthSolution.modalitySyntheticAssist,
+    );
+    expect(synthetic.hasFreshHandCapture, isFalse);
+    final next = solver.solve(
+      nowMicros: 200000,
+      vision: camera(200000),
+      activeModalitiesMask: webcam,
+    );
+    expect(next.hasFreshHandCapture, isTrue);
+  });
+
   group('Tri-Camera Hand & 4-Finger Pinch Fusion (Visor + Joystick + PC Faro)', () {
     test(
       'fuses all 3 cameras simultaneously, rejects an occluded outlier camera, and votes anti-occlusion 4-finger Pinch',

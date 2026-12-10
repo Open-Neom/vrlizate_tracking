@@ -612,6 +612,9 @@ class VrTriNodeDepthSolution {
   static const int modalityMonitorFiducial = 1 << 4;
   static const int modalityFiducialPnp = 1 << 5;
   static const int modalitySyntheticAssist = 1 << 6;
+  /// Every tracked wrist in this packet was seen in a new physical webcam frame.
+  /// Earlier Faro versions leave this optional VRB1 flag clear.
+  static const int freshHandCapture = 1 << 7;
 
   /// Minimum overall confidence required to treat head/desk geometry as an
   /// active spatial observation rather than an unobserved solver seed.
@@ -673,6 +676,8 @@ class VrTriNodeDepthSolution {
   bool get hasValidSpatialObservation => confidence >= minValidPoseConfidence;
   bool get isSyntheticSimulation =>
       (activeModalitiesMask & modalitySyntheticAssist) != 0;
+  bool get hasFreshHandCapture =>
+      !isSyntheticSimulation && (activeModalitiesMask & freshHandCapture) != 0;
   bool get hasLeftHandObservation => leftHandConfidence >= 0.25;
   bool get hasRightHandObservation => rightHandConfidence >= 0.25;
 
@@ -715,11 +720,16 @@ class VrTriNodeDepthSolution {
     );
   }
 
-  VrTrackedHandsSnapshot toTrackedHandsSnapshot() => VrTrackedHandsSnapshot(
+  VrTrackedHandsSnapshot toTrackedHandsSnapshot({
+    int? leftCaptureTimestampMicros,
+    int? rightCaptureTimestampMicros,
+  }) => VrTrackedHandsSnapshot(
     timestampMicros: timestampMicros,
     sourceLabel: 'Estación Faro Desktop IA',
     left: leftHandConfidence >= 0.25
         ? VrTrackedHandSample(
+            captureTimestampMicros: leftCaptureTimestampMicros ??
+                (hasFreshHandCapture ? timestampMicros : -1),
             headRelativeMeters: _leftHandRelHead,
             pinchTipHeadRelativeMeters: _leftHandRelHead,
             palmDepthMeters: (-_leftHandRelHead.z).abs(),
@@ -748,6 +758,8 @@ class VrTriNodeDepthSolution {
         : null,
     right: rightHandConfidence >= 0.25
         ? VrTrackedHandSample(
+            captureTimestampMicros: rightCaptureTimestampMicros ??
+                (hasFreshHandCapture ? timestampMicros : -1),
             headRelativeMeters: _rightHandRelHead,
             pinchTipHeadRelativeMeters: _rightHandRelHead,
             palmDepthMeters: (-_rightHandRelHead.z).abs(),

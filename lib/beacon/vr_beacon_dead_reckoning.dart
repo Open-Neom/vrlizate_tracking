@@ -61,6 +61,9 @@ class VrBeaconDeadReckoningGate {
   // Sender tracking state
   VrTriNodeDepthSolution? _lastTransmitted;
   int _lastTransmittedUs = -10000000;
+  int? _lastTransmittedHandCaptureUs;
+  // Send evidence often enough for held gestures while the pose is stationary.
+  static const _handCaptureIntervalUs = 80000;
   final vm.Vector3 _lastTransmittedHeadVel = vm.Vector3.zero();
 
   VrTriNodeDepthSolution? _prevCandidate;
@@ -88,6 +91,7 @@ class VrBeaconDeadReckoningGate {
   void reset() {
     _lastTransmitted = null;
     _lastTransmittedUs = -10000000;
+    _lastTransmittedHandCaptureUs = null;
     _lastTransmittedHeadVel.setZero();
     _prevCandidate = null;
     _prevCandidateUs = -10000000;
@@ -166,6 +170,11 @@ class VrBeaconDeadReckoningGate {
       return _commitTransmit(candidate, nowMicros);
     }
 
+    final lastHandUs = _lastTransmittedHandCaptureUs;
+    if (candidate.hasFreshHandCapture &&
+        (lastHandUs == null || nowMicros - lastHandUs >= _handCaptureIntervalUs)) {
+      return _commitTransmit(candidate, nowMicros);
+    }
     // Immediate 0-latency pass-through on discrete semantic/modality changes
     final candLeftTracked = candidate.leftHandConfidence >= 0.25;
     final lastLeftTracked = last.leftHandConfidence >= 0.25;
@@ -179,7 +188,8 @@ class VrBeaconDeadReckoningGate {
         candidate.rightActivePinchFinger != last.rightActivePinchFinger ||
         candidate.visorFiducialLocked != last.visorFiducialLocked ||
         candidate.joystickFiducialLocked != last.joystickFiducialLocked ||
-        candidate.activeModalitiesMask != last.activeModalitiesMask ||
+        ((candidate.activeModalitiesMask ^ last.activeModalitiesMask) &
+                ~VrTriNodeDepthSolution.freshHandCapture) != 0 ||
         candLeftTracked != lastLeftTracked ||
         candRightTracked != lastRightTracked ||
         (candidate.estimatedUserIpdMeters != null) !=
@@ -252,6 +262,7 @@ class VrBeaconDeadReckoningGate {
   bool _commitTransmit(VrTriNodeDepthSolution candidate, int nowMicros) {
     _lastTransmitted = candidate;
     _lastTransmittedUs = nowMicros;
+    if (candidate.hasFreshHandCapture) _lastTransmittedHandCaptureUs = nowMicros;
     _lastTransmittedHeadVel.setFrom(_smoothedCandidateHeadVel);
     _transmittedCount++;
     return true;
@@ -341,7 +352,8 @@ class VrBeaconDeadReckoningGate {
       rightActivePinchFinger: base.rightActivePinchFinger,
       gesture: base.gesture,
       confidence: base.confidence,
-      activeModalitiesMask: base.activeModalitiesMask,
+      activeModalitiesMask:
+          base.activeModalitiesMask & ~VrTriNodeDepthSolution.freshHandCapture,
       visorFiducialLocked: base.visorFiducialLocked,
       joystickFiducialLocked: base.joystickFiducialLocked,
       visorFiducialReprojectionRmsPx: base.visorFiducialReprojectionRmsPx,

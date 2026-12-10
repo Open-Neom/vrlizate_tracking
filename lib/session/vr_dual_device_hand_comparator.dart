@@ -249,6 +249,8 @@ class VrDualDeviceHandFusionEngine {
   double _visorRightOpenness = 0.5;
   int _lastMediaPipeHandsUs = -1;
   int _lastVisorUs = -1;
+  int _visorLeftCaptureUs = -1;
+  int _visorRightCaptureUs = -1;
 
   vm.Vector3? _joystickHandRaw;
   double _joystickHandConf = 0.0;
@@ -287,6 +289,8 @@ class VrDualDeviceHandFusionEngine {
   VrCompactMudraSample? _pcLeftMudra;
   VrCompactMudraSample? _pcRightMudra;
   int _lastPcUs = -1;
+  int _pcLeftCaptureUs = -1;
+  int _pcRightCaptureUs = -1;
 
   VrDualDeviceHandComparison? _latestComparison;
 
@@ -390,6 +394,7 @@ class VrDualDeviceHandFusionEngine {
     }
 
     if (left != null) {
+      _visorLeftCaptureUs = timestampMicros;
       final rawDepth = _estimatePalmDepthMeters(
         left,
         measuredDepthMeters,
@@ -491,6 +496,7 @@ class VrDualDeviceHandFusionEngine {
     }
 
     if (right != null) {
+      _visorRightCaptureUs = timestampMicros;
       final rawDepth = _estimatePalmDepthMeters(
         right,
         measuredDepthMeters,
@@ -621,7 +627,12 @@ class VrDualDeviceHandFusionEngine {
         : (_visorProfile.hasUltraWideFisheye ? 0.50 : 0.58);
 
     _lastVisorUs = timestampMicros;
+    _visorLeftInfilled = false;
+    _visorLeftPinchTipRaw = null;
+    _visorLeftPosture = VrHandPosture.unknown;
+    _visorLeftOpenness = 0.5;
     if (leftUv != null && leftConfidence >= 0.25) {
+      _visorLeftCaptureUs = timestampMicros;
       _visorLeftRaw = _visorProfile.projectUvToHeadRelativeMeters(
         leftUv.x,
         leftUv.y,
@@ -643,7 +654,12 @@ class VrDualDeviceHandFusionEngine {
       _visorLeftWorldLandmarks21 = null;
     }
 
+    _visorRightInfilled = false;
+    _visorRightPinchTipRaw = null;
+    _visorRightPosture = VrHandPosture.unknown;
+    _visorRightOpenness = 0.5;
     if (rightUv != null && rightConfidence >= 0.25) {
+      _visorRightCaptureUs = timestampMicros;
       _visorRightRaw = _visorProfile.projectUvToHeadRelativeMeters(
         rightUv.x,
         rightUv.y,
@@ -702,6 +718,12 @@ class VrDualDeviceHandFusionEngine {
     _lastJoystickUs = timestampMicros;
     _joystickRole = cameraRole;
     _joystickUsesMediaPipe21 = false;
+    _joystickLeftMudra = null;
+    _joystickRightMudra = null;
+    _joystickLeftPosture = VrHandPosture.unknown;
+    _joystickRightPosture = VrHandPosture.unknown;
+    _joystickLeftOpenness = 0.5;
+    _joystickRightOpenness = 0.5;
     _joystickLeftRaw = null;
     _joystickLeftConf = 0.0;
     _joystickLeftPinch = 0.0;
@@ -872,6 +894,7 @@ class VrDualDeviceHandFusionEngine {
     _lastPcUs = timestampMicros;
     final l = beaconHands.left;
     if (l != null && l.isTracked) {
+      _pcLeftCaptureUs = l.captureTimestampMicros ?? timestampMicros;
       _pcLeftRaw = l.headRelativeMeters;
       _pcLeftConf = l.confidence.clamp(0.0, 1.0);
       _pcLeftRaised = l.raised;
@@ -893,6 +916,7 @@ class VrDualDeviceHandFusionEngine {
 
     final r = beaconHands.right;
     if (r != null && r.isTracked) {
+      _pcRightCaptureUs = r.captureTimestampMicros ?? timestampMicros;
       _pcRightRaw = r.headRelativeMeters;
       _pcRightConf = r.confidence.clamp(0.0, 1.0);
       _pcRightRaised = r.raised;
@@ -1374,10 +1398,46 @@ class VrDualDeviceHandFusionEngine {
               : _rightPinchTipFilter.filter(_visorRightPinchTipRaw!, nowTime))
         : rightFused?.pos;
 
+    ({int latest, int shared}) captures(int? visor, int? joystick, int? faro) {
+      final first = visor ?? joystick ?? faro ?? -1;
+      return (
+        latest: math.max(visor ?? first, math.max(joystick ?? first, faro ?? first)),
+        shared: math.min(visor ?? first, math.min(joystick ?? first, faro ?? first)),
+      );
+    }
+
+    // Older Faro peers can still position the hands. Keep a prediction out of
+    // finger fusion when the visor or controller has measured finger data.
+    bool useFaroGesture(int captureUs, bool otherFingerData) =>
+        !otherFingerData ||
+        (captureUs >= 0 && nowMicros - captureUs <= freshnessMicros);
+    final useLeftFaro = pcLeft != null && useFaroGesture(
+      _pcLeftCaptureUs,
+      (visorLeft != null && _visorLeftLandmarks21 != null) ||
+          (joyLeft != null && _joystickLeftMudra != null),
+    );
+    final useRightFaro = pcRight != null && useFaroGesture(
+      _pcRightCaptureUs,
+      (visorRight != null && _visorRightLandmarks21 != null) ||
+          (joyRight != null && _joystickRightMudra != null),
+    );
+    final leftCaptures = captures(
+      visorLeft == null ? null : _visorLeftCaptureUs,
+      joyLeft == null ? null : _lastJoystickUs,
+      useLeftFaro ? _pcLeftCaptureUs : null,
+    );
+    final rightCaptures = captures(
+      visorRight == null ? null : _visorRightCaptureUs,
+      joyRight == null ? null : _lastJoystickUs,
+      useRightFaro ? _pcRightCaptureUs : null,
+    );
+
     return VrTrackedHandsSnapshot(
       left: leftFused == null
           ? null
           : VrTrackedHandSample(
+              captureTimestampMicros: leftCaptures.latest,
+              holdCaptureTimestampMicros: leftCaptures.shared,
               headRelativeMeters: leftFused.pos,
               pinchTipHeadRelativeMeters: leftPinchTip,
               palmDepthMeters: (-leftFused.pos.z).abs(),
@@ -1397,12 +1457,14 @@ class VrDualDeviceHandFusionEngine {
               multiViewMudraObservations: <VrCompactMudraSample>[
                 if (joyLeft != null && _joystickLeftMudra != null)
                   _joystickLeftMudra!,
-                if (pcLeft != null && _pcLeftMudra != null) _pcLeftMudra!,
+                if (useLeftFaro && _pcLeftMudra != null) _pcLeftMudra!,
               ],
             ),
       right: rightFused == null
           ? null
           : VrTrackedHandSample(
+              captureTimestampMicros: rightCaptures.latest,
+              holdCaptureTimestampMicros: rightCaptures.shared,
               headRelativeMeters: rightFused.pos,
               pinchTipHeadRelativeMeters: rightPinchTip,
               palmDepthMeters: (-rightFused.pos.z).abs(),
@@ -1422,7 +1484,7 @@ class VrDualDeviceHandFusionEngine {
               multiViewMudraObservations: <VrCompactMudraSample>[
                 if (joyRight != null && _joystickRightMudra != null)
                   _joystickRightMudra!,
-                if (pcRight != null && _pcRightMudra != null) _pcRightMudra!,
+                if (useRightFaro && _pcRightMudra != null) _pcRightMudra!,
               ],
             ),
       timestampMicros: nowMicros,
@@ -1497,8 +1559,12 @@ class VrDualDeviceHandFusionEngine {
     _visorRightWorldLandmarks21 = null;
     _lastMediaPipeHandsUs = -1;
     _lastVisorUs = -1;
+    _visorLeftCaptureUs = -1;
+    _visorRightCaptureUs = -1;
     _lastJoystickUs = -1;
     _lastPcUs = -1;
+    _pcLeftCaptureUs = -1;
+    _pcRightCaptureUs = -1;
     _latestComparison = null;
   }
 }

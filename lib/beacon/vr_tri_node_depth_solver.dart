@@ -346,7 +346,9 @@ class VrTriNodeDepthSolver {
     _lastVisorSpikeHeld = false;
     _lastHandSpikeHeld = false;
     final isDuplicateVisionFrame =
-        vision != null && identical(vision, _lastObservedVisionRef);
+        vision != null && (identical(vision, _lastObservedVisionRef) ||
+            (_lastObservedVisionRef != null && vision.timestampMicros > 0 &&
+             vision.timestampMicros <= _lastObservedVisionRef!.timestampMicros));
     var visionDtSec = dtSec;
     if (vision != null && !isDuplicateVisionFrame) {
       if (_lastVisionObservedAtUs > 0) {
@@ -357,8 +359,6 @@ class VrTriNodeDepthSolver {
       }
       _lastObservedVisionRef = vision;
       _lastVisionObservedAtUs = nowMicros;
-    } else if (vision == null) {
-      _lastObservedVisionRef = null;
     }
     final alphaPos = (dtSec * 12.0).clamp(0.08, 0.85);
     final alphaHand = (dtSec * 18.0).clamp(0.12, 0.92);
@@ -422,7 +422,8 @@ class VrTriNodeDepthSolver {
       }
     }
 
-    var effectiveModalitiesMask = activeModalitiesMask;
+    var effectiveModalitiesMask =
+        activeModalitiesMask & ~VrTriNodeDepthSolution.freshHandCapture;
     if (visorPnpPose != null || joyPnpPose != null) {
       effectiveModalitiesMask |= VrTriNodeDepthSolution.modalityFiducialPnp;
     }
@@ -1202,6 +1203,16 @@ class VrTriNodeDepthSolver {
         )
         .clamp(0.0, 1.0);
 
+    // A solver tick may predict one wrist while the webcam sees the other.
+    // The VRB1 flag certifies only packets whose tracked wrists were observed.
+    if (vision != null && !isDuplicateVisionFrame &&
+        (activeModalitiesMask & VrTriNodeDepthSolution.modalityWebcamAi) != 0 &&
+        (activeModalitiesMask & VrTriNodeDepthSolution.modalitySyntheticAssist) == 0 &&
+        (_leftConfidence >= 0.25 || _rightConfidence >= 0.25) &&
+        (_leftConfidence < 0.25 || vision.leftWrist?.isValid == true) &&
+        (_rightConfidence < 0.25 || vision.rightWrist?.isValid == true)) {
+      effectiveModalitiesMask |= VrTriNodeDepthSolution.freshHandCapture;
+    }
     return VrTriNodeDepthSolution(
       timestampMicros: nowMicros,
       sequence: ++_sequence,
