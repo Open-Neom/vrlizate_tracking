@@ -548,7 +548,7 @@ class VrDesktopMediaVaultServer extends ChangeNotifier {
   }
 
   /// Scans a directory on the Computer for `.mp4`/`.webm`/`.mov`/`.mkv` 360° &
-  /// Cinema videos, `.vrlw` worlds, `.vrlz`/`.vrz` packages, `.glb` holograms,
+  /// Cinema videos, `.vrlw` worlds, `.vrlz` packages, `.glb` holograms,
   /// and WebVR project subdirectories containing `index.html`.
   Future<int> scanDirectory(String? directoryPath, {bool notify = true}) async {
     if (kIsWeb) return 0;
@@ -646,7 +646,7 @@ class VrDesktopMediaVaultServer extends ChangeNotifier {
         filePath: file.path,
         mimeType: 'application/octet-stream',
       );
-    } else if (lower.endsWith('.vrlz') || lower.endsWith('.vrz')) {
+    } else if (lower.endsWith('.vrlz')) {
       if (stat.size <= VrlzPackage.maxBytes) {
         try {
           final bytes = await file.readAsBytes();
