@@ -328,6 +328,7 @@ class VrTriNodeDepthSolver {
   VrTriNodeDepthSolution solve({
     required int nowMicros,
     VrDesktopVisionFrame? vision,
+    int? visionCaptureUs,
     VrVisorBeaconFeedback? visorFeedback,
     int activeModalitiesMask = VrTriNodeDepthSolution.modalityWifiUdp,
     List<CalibratedCameraView>? secondaryCameraViews,
@@ -1205,12 +1206,24 @@ class VrTriNodeDepthSolver {
 
     // A solver tick may predict one wrist while the webcam sees the other.
     // The VRB1 flag certifies only packets whose tracked wrists were observed.
-    if (vision != null && !isDuplicateVisionFrame &&
+    final measured =
+        vision != null &&
+        !isDuplicateVisionFrame &&
         (activeModalitiesMask & VrTriNodeDepthSolution.modalityWebcamAi) != 0 &&
-        (activeModalitiesMask & VrTriNodeDepthSolution.modalitySyntheticAssist) == 0 &&
-        (_leftConfidence >= 0.25 || _rightConfidence >= 0.25) &&
-        (_leftConfidence < 0.25 || vision.leftWrist?.isValid == true) &&
-        (_rightConfidence < 0.25 || vision.rightWrist?.isValid == true)) {
+        (activeModalitiesMask &
+                VrTriNodeDepthSolution.modalitySyntheticAssist) ==
+            0;
+    final leftSeen =
+        measured &&
+        _leftConfidence >= 0.25 &&
+        vision.leftWrist?.isValid == true;
+    final rightSeen =
+        measured &&
+        _rightConfidence >= 0.25 &&
+        vision.rightWrist?.isValid == true;
+    if ((leftSeen || rightSeen) &&
+        (_leftConfidence < 0.25 || leftSeen) &&
+        (_rightConfidence < 0.25 || rightSeen)) {
       effectiveModalitiesMask |= VrTriNodeDepthSolution.freshHandCapture;
     }
     return VrTriNodeDepthSolution(
@@ -1234,6 +1247,18 @@ class VrTriNodeDepthSolver {
       rightHandRaised: _rightRaised,
       leftPinchStrength: _leftPinch,
       rightPinchStrength: _rightPinch,
+      leftHandCapture: leftSeen && visionCaptureUs != null
+          ? (
+              timestampMicros: visionCaptureUs,
+              indexExtended: vision.leftIndexExtended,
+            )
+          : null,
+      rightHandCapture: rightSeen && visionCaptureUs != null
+          ? (
+              timestampMicros: visionCaptureUs,
+              indexExtended: vision.rightIndexExtended,
+            )
+          : null,
       leftActivePinchFinger: _leftPinchFinger,
       rightActivePinchFinger: _rightPinchFinger,
       gesture: gesture,

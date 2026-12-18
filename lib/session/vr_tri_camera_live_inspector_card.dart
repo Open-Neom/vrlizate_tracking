@@ -322,24 +322,24 @@ class _VrTriCameraLiveInspectorCardState
               ),
               const SizedBox(height: 8),
               SwitchListTile.adaptive(
-                key: const ValueKey('emudra_tri_camera_switch'),
+                key: const ValueKey('vmudra_tri_camera_switch'),
                 contentPadding: EdgeInsets.zero,
                 title: const Text(
-                  'eMudras Cyberneom Tri-Cámara (Visor + Joystick + PC)',
+                  'vMudras Cyberneom Tri-Cámara (Visor + Joystick + PC)',
                   style: TextStyle(color: Colors.white, fontSize: 13),
                 ),
                 subtitle: Text(
-                  'Estado: ${service.latestEMudraState.activeMudra.name} · '
-                  'Confianza: ${(service.latestEMudraState.fusedConfidence * 100).round()}% · '
-                  'Cámaras activas: ${service.latestEMudraState.contributingCameras.length}/3 · '
-                  'Profundidad mano: ${service.latestEMudraState.dominantHandDepthMeters.toStringAsFixed(2)} m '
-                  '(${VrDepthColorPalette.labelForDistanceMeters(service.latestEMudraState.dominantHandDepthMeters)})\n'
+                  'Estado: ${service.latestVMudraState.activeMudra.name} · '
+                  'Confianza: ${(service.latestVMudraState.fusedConfidence * 100).round()}% · '
+                  'Cámaras activas: ${service.latestVMudraState.contributingCameras.length}/3 · '
+                  'Profundidad mano: ${service.latestVMudraState.dominantHandDepthMeters.toStringAsFixed(2)} m '
+                  '(${VrDepthColorPalette.labelForDistanceMeters(service.latestVMudraState.dominantHandDepthMeters)})\n'
                   'Planificador baja latencia: ${service.activeSensingSchedule.reason} '
                   '(Visor CV: ${service.activeSensingSchedule.runVisorCvStream ? "${service.activeSensingSchedule.visorAnalysisIntervalMs} ms" : "0 Hz reposo"})',
                   style: const TextStyle(color: Colors.white70, fontSize: 11),
                 ),
-                value: service.eMudraControlEnabled,
-                onChanged: service.setEMudraControlEnabled,
+                value: service.vMudraControlEnabled,
+                onChanged: service.setVMudraControlEnabled,
               ),
               Text(
                 '${VrTranslationConstants.passthroughCurtainTitle} · $mixPct%',
@@ -593,7 +593,7 @@ class _VrTriCameraLiveInspectorCardState
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  'Comparativa Visor ↔ Joystick 2D · ${profile.badgeLabel}',
+                  'Comparativa de manos · ${profile.badgeLabel}',
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 11.2,
@@ -625,11 +625,26 @@ class _VrTriCameraLiveInspectorCardState
           ),
           const SizedBox(height: 4),
           Text(
-            'Visor (C1): D=${fmtVec(comp?.visorRightMeters)} · '
-            'I=${fmtVec(comp?.fusedLeftMeters)}  |  '
-            'Joystick (2D): ${fmtVec(comp?.joystickRightMeters)}',
+            'Visor · D=${fmtVec(comp?.visorRightMeters)} · '
+            'I=${fmtVec(comp?.visorLeftMeters)}\n'
+            'Mando · D=${fmtVec(comp?.joystickRightMeters)} · '
+            'I=${fmtVec(comp?.joystickLeftMeters)}',
             style: const TextStyle(color: Colors.white70, fontSize: 10),
           ),
+          if (comp != null && comp.pcSeesAnyHand)
+            Text(
+              'Faro · D=${fmtVec(comp.pcRightMeters)} · '
+              'I=${fmtVec(comp.pcLeftMeters)}',
+              style: const TextStyle(color: Colors.white70, fontSize: 10),
+            ),
+          if (comp != null)
+            for (final match in comp.agreements)
+              Text(
+                '${match.hand == ControllerHand.left ? 'Izquierda' : 'Derecha'}'
+                ' · ${match.pair.label} · ${match.percent}% '
+                '(Δ ${(match.meters * 100).round()} cm)',
+                style: const TextStyle(color: Colors.white70, fontSize: 10),
+              ),
           if (comp?.agreementPercent != null) ...[
             const SizedBox(height: 4),
             LinearProgressIndicator(

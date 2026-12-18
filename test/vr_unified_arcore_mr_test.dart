@@ -72,7 +72,7 @@ void main() {
       lms[8] = {'x': 0.482, 'y': 0.441, 'z': 0.0};
 
       nowUs += 34000;
-      platform.controller.add({
+      final frame = <String, dynamic>{
         'timestampNs': nowUs * 1000,
         'frameTimestampNs': nowUs * 1000,
         'state': 'tracking',
@@ -97,14 +97,17 @@ void main() {
             'extentZ': 2.5,
           },
         ],
+        'handObservationAgeUs': 14000,
         'hands': [
           {
             'handedness': 'right',
             'score': 0.95,
             'landmarks': lms,
+            'previewTextureUv': List.generate(42, (i) => i.isEven ? .67 : .31),
           },
         ],
-      });
+      };
+      platform.controller.add(frame);
       await Future<void>.delayed(const Duration(milliseconds: 10));
 
       expect(service.latestArCoreDepthMeters, closeTo(1.42, 1e-3));
@@ -116,6 +119,42 @@ void main() {
       expect(hands, isNotNull);
       expect(hands!.right?.isTracked, isTrue);
       expect(hands.right?.isIndexPinching, isTrue);
+      expect(hands.right?.captureTimestampMicros, nowUs - 14000);
+      expect(service.arCoreHandProjection.right.first.dx, .67);
+      expect(service.arCoreHandProjection.right.first.dy, .31);
+      expect(service.arCoreHandProjection.left, isEmpty);
+      final notifiedWhenExpired = Completer<void>();
+      service.addListener(() {
+        if (service.arCoreHandProjection.right.isEmpty &&
+            !notifiedWhenExpired.isCompleted) {
+          notifiedWhenExpired.complete();
+        }
+      });
+      nowUs += 250000 - 14000;
+      expect(service.arCoreHandProjection.right, isEmpty);
+      await notifiedWhenExpired.future.timeout(const Duration(seconds: 2));
+
+      Future<void> emit({bool paused = false}) async {
+        nowUs += 34000;
+        platform.controller.add({
+          ...frame,
+          'timestampNs': nowUs * 1000,
+          'frameTimestampNs': nowUs * 1000,
+          if (paused) 'handsStatus': 'thermal_backoff',
+        });
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      await emit();
+      expect(service.sampleTrackedHands()?.right?.isIndexPinching, isTrue);
+      await emit(paused: true);
+      expect(service.handInferencePausedByHeat, isTrue);
+      expect(service.arCoreHandProjection.right, isEmpty);
+      expect(service.sampleTrackedHands()?.right, isNull);
+      expect(service.arCorePassthroughTextureId, 77);
+      await emit();
+      expect(service.handInferencePausedByHeat, isFalse);
+      expect(service.sampleTrackedHands()?.right?.captureTimestampMicros, nowUs - 14000);
     },
   );
 }

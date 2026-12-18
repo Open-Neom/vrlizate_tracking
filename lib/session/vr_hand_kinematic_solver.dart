@@ -475,7 +475,8 @@ class VrHandKinematicSolver {
 
       if (rawLen <= 1e-5 || !rawLen.isFinite) {
         final fallbackLen =
-            state.calibratedBoneLengths[b] ?? (0.5 * (targetMin + targetMax));
+            (state.calibratedBoneLengths[b] ?? (0.5 * (targetMin + targetMax)))
+                .clamp(targetMin, targetMax);
         out[spec.child] =
             out[spec.parent] + vm.Vector3(0.0, -fallbackLen, 0.0);
         repairedOutliers++;
@@ -493,7 +494,10 @@ class VrHandKinematicSolver {
           rawLen <= targetMax) {
         state.calibratedBoneLengths[b] = learned * 0.92 + rawLen * 0.08;
       }
-      final refLen = state.calibratedBoneLengths[b]!;
+      // A new apparent palm size can put last frame's learned length outside
+      // today's anatomical range. Intersect the tolerance around a feasible
+      // length so a hand approaching a surface never produces an empty range.
+      final refLen = state.calibratedBoneLengths[b]!.clamp(targetMin, targetMax);
 
       // Allow natural foreshortening/pose variation (±16%) around the user's
       // calibrated bone length, while strictly pulling back outliers.

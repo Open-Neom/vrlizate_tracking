@@ -279,6 +279,8 @@ class VrDesktopAutonomousBridgeEngine {
 
   int _epoch = 0;
   int _highConfidenceStreak = 0;
+  int? _lastBilateralUs;
+  bool get hasCameraEvidence => _highConfidenceStreak >= 2;
   bool _joystickVisionOffloaded = false;
   bool _deskSafetyActive = false;
   double _qualityScale = 1.0;
@@ -301,6 +303,52 @@ class VrDesktopAutonomousBridgeEngine {
     _decisionHistory.insert(0, entry);
     if (_decisionHistory.length > 8) {
       _decisionHistory.removeRange(8, _decisionHistory.length);
+    }
+  }
+
+  void resetCameraEvidence() {
+    _lastBilateralUs = null;
+    _highConfidenceStreak = 0;
+    _joystickVisionOffloaded = false;
+  }
+
+  /// Observe at camera cadence, independently of the slower directive timer.
+  /// The bridge replaces a whole camera, so it must see both hands reliably.
+  void observeHands(VrTriNodeDepthSolution solution, int nowMicros) {
+    final last = _lastBilateralUs;
+    if (!autonomousModeEnabled ||
+        solution.isSyntheticSimulation ||
+        (solution.activeModalitiesMask &
+                VrTriNodeDepthSolution.modalityWebcamAi) ==
+            0) {
+      resetCameraEvidence();
+      return;
+    }
+    if (last != null && (nowMicros < last || nowMicros - last > 250000)) {
+      resetCameraEvidence();
+    }
+    if (!solution.hasHandTiming) return; // Prediction, not a measurement.
+    final left = solution.leftHandCapture;
+    final right = solution.rightHandCapture;
+    if (left == null ||
+        right == null ||
+        left.indexExtended == null ||
+        right.indexExtended == null ||
+        left.timestampMicros > nowMicros ||
+        right.timestampMicros > nowMicros ||
+        solution.leftHandConfidence < 0.38 ||
+        solution.rightHandConfidence < 0.38) {
+      resetCameraEvidence();
+      return;
+    }
+    final stamp = math.min(left.timestampMicros, right.timestampMicros);
+    if (nowMicros - stamp > 250000 || stamp <= (_lastBilateralUs ?? -1)) return;
+    _lastBilateralUs = stamp;
+    if (solution.leftHandConfidence >= 0.58 &&
+        solution.rightHandConfidence >= 0.58) {
+      _highConfidenceStreak = math.min(2, _highConfidenceStreak + 1);
+    } else if (!_joystickVisionOffloaded) {
+      _highConfidenceStreak = 0;
     }
   }
 
@@ -335,7 +383,7 @@ class VrDesktopAutonomousBridgeEngine {
     }
 
     if (!autonomousModeEnabled) {
-      _joystickVisionOffloaded = false;
+      resetCameraEvidence();
       _deskSafetyActive = false;
       _qualityScale = 1.0;
       _lastGesture = solution.gesture;
@@ -365,21 +413,11 @@ class VrDesktopAutonomousBridgeEngine {
     }
 
     // 1. Autonomous Joystick CV Camera Offload with hysteresis
-    final hasAiModality =
-        (solution.activeModalitiesMask &
-            VrTriNodeDepthSolution.modalityWebcamAi) !=
-        0;
-    if (pcCaps.computeTier == VrDesktopComputeTier.entryAssist) {
-      _highConfidenceStreak = 0;
-      _joystickVisionOffloaded = false;
-    } else if (hasAiModality && solution.confidence >= 0.58) {
-      _highConfidenceStreak = math.min(_highConfidenceStreak + 1, 10);
-      if (_highConfidenceStreak >= 2) {
-        _joystickVisionOffloaded = true;
-      }
-    } else if (!hasAiModality || solution.confidence < 0.38) {
-      _highConfidenceStreak = 0;
-      _joystickVisionOffloaded = false;
+    if (!visorConnected || pcCaps.computeTier == VrDesktopComputeTier.entryAssist) {
+      resetCameraEvidence();
+    } else {
+      observeHands(solution, nowMicros);
+      _joystickVisionOffloaded = hasCameraEvidence;
     }
 
     // 2. Negotiate Tri-Device Capability-Matched Execution Plan
@@ -424,7 +462,8 @@ class VrDesktopAutonomousBridgeEngine {
     }
 
     // 3. Autonomous Visor SLAM offload & FPS-driven quality scaling
-    final hasSpatialObs = solution.hasValidSpatialObservation;
+    final hasSpatialObs =
+        !solution.isSyntheticSimulation && solution.hasValidSpatialObservation;
     final offloadVisorSlam =
         hasSpatialObs &&
         (plan.offloadVisorSlamToPc ||
@@ -498,15 +537,21 @@ class VrDesktopAutonomousBridgeEngine {
         _lastGesture == VrBeaconHandGesture.leftPinch ||
         _lastGesture == VrBeaconHandGesture.rightPinch;
     _lastGesture = solution.gesture;
-    if (isPinch && !wasPinch && hapticAlert == null) {
+    if (isPinch &&
+        !wasPinch &&
+        hapticAlert == null &&
+        !solution.isSyntheticSimulation &&
+        (solution.hasHandTiming || solution.hasFreshHandCapture)) {
       hapticAlert = 'hand_pinch_confirm';
     }
 
     // 6. Recommended Joystick Hz boost when freed from video & CV (and not BLE-only)
     final recommendedHz =
-        (!(joyCaps?.bleOnly ?? false) && offloadCast && _joystickVisionOffloaded)
-            ? 120
-            : 60;
+        (!(joyCaps?.bleOnly ?? false) &&
+            offloadCast &&
+            _joystickVisionOffloaded)
+        ? 120
+        : 60;
 
     final summaryParts = <String>[
       if (plan.pcRendersStereoFrame)

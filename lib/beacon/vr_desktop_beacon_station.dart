@@ -210,6 +210,11 @@ class VrDesktopBeaconStation extends ChangeNotifier {
   String? _lastJoystickHelloClientNonce;
   String? _lastJoystickHelloServerNonce;
   int _lastVisorSeenUs = -10000000;
+  int? _visorClockUs;
+  int _visorClockReceivedUs = 0;
+  int _webcamGeneration = 0;
+  int _visionSource = 0;
+  int? _nativeCaptureUs;
   int _lastJoystickSeenUs = -10000000;
   int _visorProtocolVersion = 1;
   bool _visorSupportsEndToEndCompactAck = false;
@@ -222,7 +227,6 @@ class VrDesktopBeaconStation extends ChangeNotifier {
   int _visorRelayedGamepadFrames = 0;
   int _visorControlsRelayedToJoystick = 0;
   int _nativeVisionFramesReceived = 0;
-  int _lastNativeVisionReceivedUs = -10000000;
   bool _pendingImmediateDirective = false;
 
   VrDesktopCapabilities? _desktopCapabilities;
@@ -264,12 +268,14 @@ class VrDesktopBeaconStation extends ChangeNotifier {
   bool get webcamEnabled => _webcamEnabled;
   bool get webcamNativeActive => _webcamNativeActive;
 
-  /// True when a physical webcam frame arrived within the last 1.0 s on the
+  /// True when a physical webcam frame was captured within the last 250 ms on the
   /// station's monotonic clock (independent of the OS native uptime epoch).
   bool get isNativeVisionLive =>
+      _webcamEnabled &&
       _webcamNativeActive &&
+      _nativeCaptureUs != null &&
       _latestNativeVisionFrame != null &&
-      (_clockUs() - _lastNativeVisionReceivedUs) < 1000000;
+      (_clockUs() - _nativeCaptureUs!) < 250000;
 
   VrDesktopVisionFrame? get latestNativeVisionFrame => _latestNativeVisionFrame;
   int get nativeVisionFramesReceived => _nativeVisionFramesReceived;
@@ -626,42 +632,74 @@ class VrDesktopBeaconStation extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _clearNativeVision() {
+    _webcamEnabled = _webcamNativeActive = false;
+    _latestVisionFrame = _latestNativeVisionFrame = null;
+    _nativeCaptureUs = null;
+    autonomousBridge.resetCameraEvidence();
+    _pendingImmediateDirective = true;
+  }
+
   Future<bool> setWebcamEnabled(bool enabled) async {
     if (_disposed) return false;
-    _webcamEnabled = enabled;
+    if (enabled && _webcamNativeActive) return true;
+    final generation = ++_webcamGeneration;
+    bool current() => !_disposed && generation == _webcamGeneration;
     if (!enabled) {
-      await _visionSub?.cancel();
+      _clearNativeVision();
+      final sub = _visionSub;
       _visionSub = null;
+      await sub?.cancel();
+      if (!current()) return false;
       await _vision.stopCapture();
-      _webcamNativeActive = false;
-      notifyListeners();
+      if (current()) notifyListeners();
       return false;
     }
+    _webcamEnabled = true;
     final supported = await _vision.isSupported();
+    if (!current()) return false;
     if (!supported) {
-      _webcamNativeActive = false;
+      _clearNativeVision();
       notifyListeners();
       return false;
     }
     _visionSub ??= _vision.frames.listen((frame) {
+      if (!_webcamEnabled || _disposed) return;
+      final previous = _latestNativeVisionFrame;
+      if (previous != null &&
+          frame.timestampMicros > 0 &&
+          frame.timestampMicros <= previous.timestampMicros) {
+        return;
+      }
+      final now = _clockUs();
+      final ms = frame.inferenceMs ?? 0;
+      final age =
+          frame.captureAgeUs ??
+          (ms.isFinite && ms >= 0 ? (ms * 1000).round() : 1000000);
+      if (age < 0 || age >= 250000) return;
+      _nativeCaptureUs = now - age;
       _latestNativeVisionFrame = frame;
       _latestVisionFrame = frame;
-      _lastNativeVisionReceivedUs = _clockUs();
       _nativeVisionFramesReceived++;
-      if (!_webcamNativeActive && _webcamEnabled) {
+      if (!_webcamNativeActive) {
         _webcamNativeActive = true;
         notifyListeners();
       }
     });
-    _webcamNativeActive = await _vision.startCapture();
-    if (!_webcamNativeActive) {
-      await _visionSub?.cancel();
-      _visionSub = null;
-    } else {
-      debugPrint('[VrDesktopBeaconStation] Native webcam capture active');
+    final started = await _vision.startCapture();
+    if (!current()) {
+      if (started && !_webcamEnabled) await _vision.stopCapture();
+      return false;
     }
-    notifyListeners();
-    return _webcamNativeActive;
+    _webcamNativeActive = started;
+    if (!started) {
+      _clearNativeVision();
+      final sub = _visionSub;
+      _visionSub = null;
+      await sub?.cancel();
+    }
+    if (current()) notifyListeners();
+    return current() && _webcamNativeActive;
   }
 
   Future<void> start({bool enableWebcam = false}) async {
@@ -738,6 +776,13 @@ class VrDesktopBeaconStation extends ChangeNotifier {
 
   Future<void> stop() async {
     _running = false;
+    _webcamGeneration++;
+    final stopWebcam = _webcamEnabled || _webcamNativeActive;
+    _clearNativeVision();
+    _visorClockUs = null;
+    _latestVisorFeedback = null;
+    _latestSolution = null;
+    _latestDirective = null;
     _tickTimer?.cancel();
     _tickTimer = null;
     _announceTimer?.cancel();
@@ -757,10 +802,7 @@ class VrDesktopBeaconStation extends ChangeNotifier {
     }
     await _visionSub?.cancel();
     _visionSub = null;
-    if (_webcamNativeActive) {
-      await _vision.stopCapture();
-      _webcamNativeActive = false;
-    }
+    if (stopWebcam) await _vision.stopCapture();
     await _dataSub?.cancel();
     _dataSub = null;
     await _discoverySub?.cancel();
@@ -929,6 +971,9 @@ class VrDesktopBeaconStation extends ChangeNotifier {
           _cachedVisorCapabilities = null;
           _cachedJoystickCapabilities = null;
           _latestVisorModeControl = null;
+          _latestVisorFeedback = null;
+          _visorClockUs = null;
+          autonomousBridge.resetCameraEvidence();
           deadReckoning.reset();
         }
         _pairedVisorAddress = dg.address;
@@ -997,6 +1042,13 @@ class VrDesktopBeaconStation extends ChangeNotifier {
       if (map == null) return;
       final rawFb = VrVisorBeaconFeedback.fromJson(map);
       if (rawFb == null) return;
+      // This signed echo biases capture time earlier by the outbound trip.
+      // It is a conservative bound, not a comparison of unrelated uptimes.
+      final clock = map['handClockUs'];
+      if (clock is int && clock >= 0 && clock > (_visorClockUs ?? -1)) {
+        _visorClockUs = clock;
+        _visorClockReceivedUs = _clockUs();
+      }
       if (rawFb.visorCapabilities != null) {
         _cachedVisorCapabilities = rawFb.visorCapabilities;
       }
@@ -1433,20 +1485,21 @@ class VrDesktopBeaconStation extends ChangeNotifier {
       vision = _latestNativeVisionFrame;
       _latestVisionFrame = vision;
       hasFreshPhysicalVision = vision != null;
+    } else if (_syntheticAssistEnabled && !_webcamEnabled) {
+      vision = syntheticVision.sample(nowUs);
+      _latestVisionFrame = vision;
+      usingSyntheticVision = true;
     } else {
-      final prevNative = _latestNativeVisionFrame;
-      if (prevNative != null &&
-          (nowUs - _lastNativeVisionReceivedUs).abs() < 450000) {
-        vision = prevNative;
-        _latestVisionFrame = vision;
-        hasFreshPhysicalVision = true;
-      } else if (_syntheticAssistEnabled && !_webcamNativeActive) {
-        vision = syntheticVision.sample(nowUs);
-        _latestVisionFrame = vision;
-        usingSyntheticVision = true;
-      } else {
-        _latestVisionFrame = null;
-      }
+      _latestVisionFrame = null;
+    }
+    final source = hasFreshPhysicalVision ? 1 : (usingSyntheticVision ? 2 : 0);
+    if (source != _visionSource) {
+      _visionSource = source;
+      // Never interpolate between a demonstration and physical tracking.
+      solver.reset();
+      deadReckoning.reset();
+      autonomousBridge.resetCameraEvidence();
+      _pendingImmediateDirective = true;
     }
 
     final visorConnected = isVisorConnected;
@@ -1468,6 +1521,7 @@ class VrDesktopBeaconStation extends ChangeNotifier {
     var solution = solver.solve(
       nowMicros: nowUs,
       vision: useVision ? vision : null,
+      visionCaptureUs: hasFreshPhysicalVision ? _nativeCaptureUs : null,
       visorFeedback: visorConnected ? _latestVisorFeedback : null,
       activeModalitiesMask: tickModalitiesMask,
     );
@@ -1494,6 +1548,12 @@ class VrDesktopBeaconStation extends ChangeNotifier {
         rightHandRaised: solution.rightHandRaised,
         leftPinchStrength: solution.leftPinchStrength,
         rightPinchStrength: solution.rightPinchStrength,
+        leftActivePinchFinger: solution.leftActivePinchFinger,
+        rightActivePinchFinger: solution.rightActivePinchFinger,
+        leftHandCapture: solution.leftHandCapture,
+        rightHandCapture: solution.rightHandCapture,
+        leftMudraWire: solution.leftMudraWire,
+        rightMudraWire: solution.rightMudraWire,
         gesture: solution.gesture,
         confidence: solution.confidence,
         activeModalitiesMask: solution.activeModalitiesMask,
@@ -1506,6 +1566,14 @@ class VrDesktopBeaconStation extends ChangeNotifier {
       );
     }
     _latestSolution = solution;
+    if (visorConnected) {
+      autonomousBridge.observeHands(solution, nowUs);
+      // Send a withdrawal immediately on occlusion, not at the next 4 Hz tick.
+      if (_latestDirective?.offloadJoystickVisionToDesktop == true &&
+          !autonomousBridge.hasCameraEvidence) {
+        _pendingImmediateDirective = true;
+      }
+    }
 
     if (_canRelayToPairedVisor) {
       final isIdleKeepalive = !visorConnected && (solution.sequence % 60 == 1);
@@ -1514,6 +1582,9 @@ class VrDesktopBeaconStation extends ChangeNotifier {
               deadReckoning.shouldTransmit(solution, nowMicros: nowUs))) {
         final datagram = VrDesktopBeaconWire.encodeBeaconState(
           sessionKey: _sessionKey!,
+          visorClockOffsetUs: _visorClockUs == null
+              ? null
+              : _visorClockUs! - _visorClockReceivedUs,
           solution: solution,
         );
         _dataSocket?.send(datagram, _pairedVisorAddress!, _pairedVisorPort!);

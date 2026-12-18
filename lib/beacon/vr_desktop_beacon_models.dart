@@ -236,6 +236,9 @@ class VrDesktopVisionFrame {
     this.frameHeight = 480,
     this.miniFrameGray32x24,
     this.inferenceMs,
+    this.captureAgeUs,
+    this.leftIndexExtended,
+    this.rightIndexExtended,
   });
 
   static const int miniWidth = 32;
@@ -283,6 +286,11 @@ class VrDesktopVisionFrame {
   final int frameHeight;
   final Uint8List? miniFrameGray32x24;
   final double? inferenceMs;
+
+  /// Exposure to native event delivery, independent of the Dart clock epoch.
+  final int? captureAgeUs;
+  final bool? leftIndexExtended;
+  final bool? rightIndexExtended;
 
   bool get hasUpperBody =>
       (nose?.isValid ?? false) ||
@@ -382,6 +390,19 @@ class VrDesktopVisionFrame {
       frameHeight: fh,
       miniFrameGray32x24: mini,
       inferenceMs: (map['inferenceMs'] as num?)?.toDouble(),
+      captureAgeUs: switch (map['captureAgeUs']) {
+        null => null,
+        int us when us >= 0 => us,
+        _ => 1000000, // Invalid timing cannot authorize a gesture.
+      },
+      leftIndexExtended: switch (map['leftIndexExtended']) {
+        bool b => b,
+        _ => null,
+      },
+      rightIndexExtended: switch (map['rightIndexExtended']) {
+        bool b => b,
+        _ => null,
+      },
     );
   }
 }
@@ -550,6 +571,10 @@ class VrVisorBeaconFeedback {
   }
 }
 
+/// Time in the station clock before encoding, in the visor clock after decoding.
+/// A null index means that the camera could not resolve the finger.
+typedef VrBeaconHandCapture = ({int timestampMicros, bool? indexExtended});
+
 /// Complete 3-node triangulation (`Computadora ↔ Visor ↔ Joystick`) + AI 3D
 /// hand/arm tracking state solved by VRlizate Desktop Estación Faro.
 ///
@@ -585,6 +610,8 @@ class VrTriNodeDepthSolution {
     required this.rightHandRaised,
     required this.leftPinchStrength,
     required this.rightPinchStrength,
+    this.leftHandCapture,
+    this.rightHandCapture,
     this.leftActivePinchFinger = VrPinchFinger.indexFinger,
     this.rightActivePinchFinger = VrPinchFinger.indexFinger,
     required this.gesture,
@@ -649,6 +676,10 @@ class VrTriNodeDepthSolution {
   final bool rightHandRaised;
   final double leftPinchStrength;
   final double rightPinchStrength;
+  final VrBeaconHandCapture? leftHandCapture;
+  final VrBeaconHandCapture? rightHandCapture;
+  bool get hasHandTiming => leftHandCapture != null || rightHandCapture != null;
+
   final VrPinchFinger leftActivePinchFinger;
   final VrPinchFinger rightActivePinchFinger;
   final VrBeaconHandGesture gesture;
@@ -661,7 +692,7 @@ class VrTriNodeDepthSolution {
   final VrFacialExpression facialExpression;
   final double facialConfidence;
 
-  /// Optional compact 5-digit eMudra wire strings streamed from Desktop Faro (`C_PC`).
+  /// Optional compact 5-digit vMudra wire strings streamed from Desktop Faro (`C_PC`).
   final String? leftMudraWire;
   final String? rightMudraWire;
 
@@ -690,7 +721,7 @@ class VrTriNodeDepthSolution {
   }) {
     final parsed = VrCompactMudraSample.tryParseWire(
       wire,
-      roleOverride: VrEMudraCameraRole.desktopFaro,
+      roleOverride: VrVMudraCameraRole.desktopFaro,
     );
     if (parsed != null) return parsed;
     final depth = (-relHead.z).abs().clamp(0.25, 1.80);
@@ -710,7 +741,7 @@ class VrTriNodeDepthSolution {
               : VrHandPosture.unknown);
     return VrCompactMudraSample.fromCoarsePose(
       hand: hand,
-      cameraRole: VrEMudraCameraRole.desktopFaro,
+      cameraRole: VrVMudraCameraRole.desktopFaro,
       confidence: confidence,
       posture: coarsePosture,
       isPinching: isPinch,
@@ -726,12 +757,16 @@ class VrTriNodeDepthSolution {
   }) => VrTrackedHandsSnapshot(
     timestampMicros: timestampMicros,
     sourceLabel: 'Estación Faro Desktop IA',
+    // Faro reports wrist positions and finger gestures, not metric tips.
     left: leftHandConfidence >= 0.25
         ? VrTrackedHandSample(
-            captureTimestampMicros: leftCaptureTimestampMicros ??
-                (hasFreshHandCapture ? timestampMicros : -1),
+            requireIndexEvidence: true,
+            indexExtended: leftHandCapture?.indexExtended,
+            captureTimestampMicros:
+                leftCaptureTimestampMicros ??
+                leftHandCapture?.timestampMicros ??
+                (!hasHandTiming && hasFreshHandCapture ? timestampMicros : -1),
             headRelativeMeters: _leftHandRelHead,
-            pinchTipHeadRelativeMeters: _leftHandRelHead,
             palmDepthMeters: (-_leftHandRelHead.z).abs(),
             velocityMetersPerSec: _leftHandVelocity,
             confidence: leftHandConfidence,
@@ -758,10 +793,13 @@ class VrTriNodeDepthSolution {
         : null,
     right: rightHandConfidence >= 0.25
         ? VrTrackedHandSample(
-            captureTimestampMicros: rightCaptureTimestampMicros ??
-                (hasFreshHandCapture ? timestampMicros : -1),
+            requireIndexEvidence: true,
+            indexExtended: rightHandCapture?.indexExtended,
+            captureTimestampMicros:
+                rightCaptureTimestampMicros ??
+                rightHandCapture?.timestampMicros ??
+                (!hasHandTiming && hasFreshHandCapture ? timestampMicros : -1),
             headRelativeMeters: _rightHandRelHead,
-            pinchTipHeadRelativeMeters: _rightHandRelHead,
             palmDepthMeters: (-_rightHandRelHead.z).abs(),
             velocityMetersPerSec: _rightHandVelocity,
             confidence: rightHandConfidence,

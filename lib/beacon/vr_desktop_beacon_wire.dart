@@ -6,6 +6,8 @@ import 'package:vector_math/vector_math.dart' as vm;
 import 'package:vrlizate/vrlizate.dart'
     show VrCompactGamepadCodec, VrCompactGamepadFrame, VrPinchFinger;
 
+import 'package:vrlizate_joystick/vrlizate_joystick.dart' show VrJoystickConstants;
+
 import 'vr_desktop_beacon_models.dart';
 
 /// Parsed `vrlizate://beacon?...` pairing invitation emitted by VRlizate Desktop.
@@ -285,7 +287,25 @@ abstract final class VrDesktopBeaconWire {
       payloadBytes = const VrCompactGamepadCodec().encode(frame);
     } else if (frame is String) {
       frameType = relayJsonStringFrameType;
-      payloadBytes = utf8.encode(frame);
+      var encoded = utf8.encode(frame);
+      // Retry the known telemetry envelope without its optional preview.
+      // Preserve the existing datagram limit for every other packet.
+      if (encoded.length > maxRelayPayloadBytes &&
+          encoded.length <= maxRelayPayloadBytes + 640 &&
+          kind == joystickControllerFrameKind) {
+        try {
+          final fields = jsonDecode(frame);
+          if (fields is Map<String, dynamic> &&
+              fields[VrJoystickConstants.fieldType] == VrJoystickConstants.visionTelemetryMessageType &&
+              fields[VrJoystickConstants.fieldJoystickMiniFrame] is String) {
+            fields.remove(VrJoystickConstants.fieldJoystickMiniFrame);
+            encoded = utf8.encode(jsonEncode(fields));
+          }
+        } on FormatException {
+          return null;
+        }
+      }
+      payloadBytes = encoded;
     } else if (frame is Uint8List) {
       frameType = relayBinaryPoseFrameType;
       payloadBytes = frame;
@@ -419,12 +439,22 @@ abstract final class VrDesktopBeaconWire {
 
   static double _dequantizeUnit(int b) => (b & 0xFF) / 255.0;
 
-  /// Packs [VrTriNodeDepthSolution] into a zero-JSON 140-byte binary datagram.
+  // Two signed capture times and two tri-state index observations. Only used
+  // when the authenticated feedback explicitly includes a visor clock.
+  static const int _handTimingBytes = 17;
+
+  /// VRB1 remains 140 bytes for legacy peers and ordinary pose updates.
   static Uint8List encodeBeaconState({
     required List<int> sessionKey,
     required VrTriNodeDepthSolution solution,
+    int? visorClockOffsetUs,
   }) {
-    final packet = Uint8List(beaconStatePacketBytes);
+    final timed =
+        visorClockOffsetUs != null &&
+        solution.hasHandTiming &&
+        !solution.isSyntheticSimulation;
+    final bodyBytes = beaconStateBodyBytes + (timed ? _handTimingBytes : 0);
+    final packet = Uint8List(bodyBytes + hmacTagBytes);
     final bd = ByteData.sublistView(packet);
     packet[0] = 0x56;
     packet[1] = 0x52;
@@ -495,11 +525,28 @@ abstract final class VrDesktopBeaconWire {
     packet[122] = solution.facialExpression.index.clamp(0, 255);
     packet[123] = _quantizeUnit(solution.facialConfidence);
 
+    if (timed) {
+      int store(VrBeaconHandCapture? capture, int offset) {
+        final stamp = capture == null
+            ? -1
+            : capture.timestampMicros + visorClockOffsetUs;
+        bd.setInt64(offset, stamp < 0 ? -1 : stamp, Endian.little);
+        return switch (capture?.indexExtended) {
+          true => 2,
+          false => 1,
+          null => 0,
+        };
+      }
+
+      packet[beaconStateBodyBytes + 16] =
+          store(solution.leftHandCapture, beaconStateBodyBytes) |
+          (store(solution.rightHandCapture, beaconStateBodyBytes + 8) << 2);
+    }
     final tag = computeTag(
       sessionKey,
-      Uint8List.sublistView(packet, 0, beaconStateBodyBytes),
+      Uint8List.sublistView(packet, 0, bodyBytes),
     );
-    packet.setRange(beaconStateBodyBytes, beaconStatePacketBytes, tag);
+    packet.setRange(bodyBytes, packet.length, tag);
     return packet;
   }
 
@@ -508,18 +555,39 @@ abstract final class VrDesktopBeaconWire {
     required List<int> sessionKey,
     required Uint8List datagram,
   }) {
+    final timed = datagram.length == beaconStatePacketBytes + _handTimingBytes;
     if (!hasMagic(datagram) ||
-        datagram.length != beaconStatePacketBytes ||
+        (!timed && datagram.length != beaconStatePacketBytes) ||
         datagram[4] != beaconStateKind) {
       return null;
     }
-    if (!verifyTagConstantTime(sessionKey, datagram, beaconStateBodyBytes)) {
+    final bodyBytes = datagram.length - hmacTagBytes;
+    if (!verifyTagConstantTime(sessionKey, datagram, bodyBytes)) {
       return null;
     }
-    final bd = ByteData.sublistView(datagram, 0, beaconStateBodyBytes);
+    final bd = ByteData.sublistView(datagram, 0, bodyBytes);
     final flags = datagram[5];
     final gestureIdx = datagram[6];
     final modalities = datagram[7];
+    VrBeaconHandCapture? left, right;
+    if (timed) {
+      final indexes = datagram[beaconStateBodyBytes + 16];
+      if ((modalities & VrTriNodeDepthSolution.modalitySyntheticAssist) != 0 ||
+          indexes > 10 || (indexes & 3) == 3) {
+        return null;
+      }
+      VrBeaconHandCapture? read(int offset, int state) {
+        final stamp = bd.getInt64(offset, Endian.little);
+        if (stamp < 0) return null;
+        return (
+          timestampMicros: stamp,
+          indexExtended: state == 0 ? null : state == 2,
+        );
+      }
+
+      left = read(beaconStateBodyBytes, indexes & 3);
+      right = read(beaconStateBodyBytes + 8, indexes >> 2);
+    }
     final seq = bd.getUint32(8, Endian.little);
     final ts = bd.getInt64(12, Endian.little);
 
@@ -548,6 +616,8 @@ abstract final class VrDesktopBeaconWire {
       rightHandRelHead: vm.Vector3(floats[15], floats[16], floats[17]),
       leftHandVelocity: vm.Vector3(floats[18], floats[19], floats[20]),
       rightHandVelocity: vm.Vector3(floats[21], floats[22], floats[23]),
+      leftHandCapture: left,
+      rightHandCapture: right,
       leftHandConfidence: _dequantizeUnit(datagram[116]),
       rightHandConfidence: _dequantizeUnit(datagram[117]),
       leftPinchStrength: _dequantizeUnit(datagram[118]),
@@ -560,7 +630,9 @@ abstract final class VrDesktopBeaconWire {
       leftHandRaised: (flags & (1 << 0)) != 0,
       rightHandRaised: (flags & (1 << 1)) != 0,
       gesture: gesture,
-      activeModalitiesMask: modalities,
+      activeModalitiesMask: timed && left == null && right == null
+          ? modalities & ~VrTriNodeDepthSolution.freshHandCapture
+          : modalities,
       visorFiducialLocked: (flags & (1 << 2)) != 0,
       joystickFiducialLocked: (flags & (1 << 3)) != 0,
       estimatedUserIpdMeters: datagram[121] > 0

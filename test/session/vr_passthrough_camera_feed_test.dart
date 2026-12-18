@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:vrlizate_tracking/session/vr_passthrough_camera_feed.dart';
 import 'package:vrlizate_tracking/session/vr_spatial_tracking_service.dart';
+import 'package:vrlizate_tracking/session/vr_visual_tracking_session.dart';
 import 'package:vrlizate_joystick/vrlizate_joystick.dart';
 
 const rear = CameraDescription(
@@ -79,6 +80,17 @@ class FakeTrackingService extends VrSpatialTrackingService {
   }
 }
 
+class _ThermalTrackingService extends FakeTrackingService {
+  _ThermalTrackingService(int Function() clock)
+    : _visual = VrVisualTrackingSession(
+        monotonicMicroseconds: clock,
+        client: VrVisionInferenceClient(monotonicMicroseconds: clock),
+      );
+  final VrVisualTrackingSession _visual;
+  @override
+  VrVisualTrackingSession get visualTracking => _visual;
+}
+
 class CountingOpticalSession extends Fake
     implements VrPassthroughCameraSession {
   int acquisitions = 0, releases = 0;
@@ -102,6 +114,118 @@ class CountingOpticalSession extends Fake
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets(
+    'hand-only thermal retry restarts image stream on both stereo leases without a remount',
+    (tester) async {
+      const vision = MethodChannel('vrlizate/vision_inference');
+      const budget = MethodChannel('vrlizate/camera_analysis_budget');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final nativeRequests = <Map<dynamic, dynamic>>[];
+      final admission = <int>[];
+      messenger.setMockMethodCallHandler(budget, (call) async {
+        final data = call.arguments;
+        if (data is Map && data['intervalMs'] is int) {
+          admission.add(data['intervalMs'] as int);
+        }
+        return {'configured': true};
+      });
+      messenger.setMockMethodCallHandler(vision, (call) async {
+        if (call.method == 'capabilities') {
+          return {'supportsYuv420Planes': true};
+        }
+        if (call.method != 'analyzeYuv') return null;
+        final data = call.arguments as Map;
+        nativeRequests.add(data);
+        if (nativeRequests.length == 1) {
+          return {'status': 'thermal_backoff', 'retryAfterMs': 2000};
+        }
+        return {
+          'status': 'ok',
+          'handsStatus': 'ok',
+          'hands': [],
+          'imageWidth': 24,
+          'imageHeight': 18,
+        };
+      });
+      var now = 1000000;
+      final tracking = _ThermalTrackingService(() => now);
+      final created = <FakePreviewCamera>[];
+      final cameraSession = VrPassthroughCameraSession(
+        observeLifecycle: false,
+        permissionGranted: () async => true,
+        camerasProvider: () async => [rear],
+        controllerFactory: (d) {
+          final c = FakePreviewCamera(d);
+          created.add(c);
+          return c;
+        },
+      );
+      final owners = [Object(), Object()];
+      try {
+        tracking.setHandLandmarkerEnabled(true);
+        for (final owner in owners) {
+          await cameraSession.acquire(
+            owner,
+            lens: CameraLensDirection.back,
+            service: tracking,
+          );
+        }
+        final cam = created.single;
+        expect(cam.analysisStarts, 1);
+        expect(tracking.passthroughMix, 0);
+        expect(tracking.visualTracking.bodyDetectionEnabled, isFalse);
+        expect(tracking.visualTracking.markerDetectionEnabled, isFalse);
+        // ignore: deprecated_member_use
+        final frame = CameraImage.fromPlatformData({
+          'width': 24,
+          'height': 18,
+          'format': 35,
+          'planes': [
+            {'bytes': Uint8List(432), 'bytesPerRow': 24, 'bytesPerPixel': 1},
+            {'bytes': Uint8List(108), 'bytesPerRow': 12, 'bytesPerPixel': 1},
+            {'bytes': Uint8List(108), 'bytesPerRow': 12, 'bytesPerPixel': 1},
+          ],
+        });
+        cam.analysis!(frame);
+        await tester.pump();
+        expect(nativeRequests, hasLength(1));
+        expect(tracking.visualTracking.handInferencePausedByHeat, isTrue);
+        expect(cam.analysisStops, 1);
+        expect(cam.analysis, isNull);
+        now += 1900000;
+        await tester.pump(const Duration(milliseconds: 1900));
+        expect(cam.analysisStarts, 1);
+        now += 350000;
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(cam.analysisStarts, 2);
+        expect(admission, [33, 0, 33]);
+        expect(cam.value.isStreamingImages, isTrue);
+        expect(cam.disposals, 0);
+        expect(created, hasLength(1));
+        // The reusable stream, rather than a direct Dart result injection, delivers
+        // the next YUV frame and the actual Vision client clears the pause.
+        cam.analysis!(frame);
+        await tester.pump();
+        expect(nativeRequests, hasLength(2));
+        for (final data in nativeRequests) {
+          expect(data['detectHands'], isTrue);
+          expect(data['detectMarker'], isFalse);
+          expect(data['detectPose'], isFalse);
+          expect(data['sourceId'], 'visor:0');
+        }
+        expect(tracking.visualTracking.handInferencePausedByHeat, isFalse);
+        expect(tracking.visualTracking.hasAnalysisWork, isTrue);
+      } finally {
+        await cameraSession.close();
+        cameraSession.dispose();
+        tracking.dispose();
+        messenger.setMockMethodCallHandler(vision, null);
+        messenger.setMockMethodCallHandler(budget, null);
+      }
+    },
+  );
 
   test(
     'preview dimensions follow camera landscape and portrait orientation',
@@ -538,6 +662,61 @@ void main() {
       );
       await session.close();
       session.dispose();
+    },
+  );
+
+  test(
+    'losing focus during hand camera permission pauses once and resumes analysis',
+    () async {
+      final tracking = FakeTrackingService()..setHandLandmarkerEnabled(true);
+      final owner = Object();
+      final requested = Completer<void>();
+      final permission = Completer<bool>();
+      final created = <FakePreviewCamera>[];
+      final session = VrPassthroughCameraSession(
+        observeLifecycle: false,
+        permissionGranted: () {
+          if (!requested.isCompleted) requested.complete();
+          return permission.future;
+        },
+        camerasProvider: () async => [rear],
+        controllerFactory: (description) {
+          final camera = FakePreviewCamera(description);
+          created.add(camera);
+          return camera;
+        },
+      );
+      addTearDown(() async {
+        await session.close();
+        session.dispose();
+        tracking.dispose();
+      });
+      var pauses = 0;
+      session.addListener(() {
+        if (session.statusFor(rear.lensDirection) !=
+            VrPassthroughCameraStatus.paused) {
+          return;
+        }
+        // Bound the microtask loop if invalidation ever queues itself again.
+        if (++pauses == 2) unawaited(session.release(owner));
+      });
+      expect(tracking.visualTracking.dedicatedHandMode, isTrue);
+      final opening = session.acquire(
+        owner,
+        lens: rear.lensDirection,
+        service: tracking,
+      );
+      await requested.future;
+      final paused = session.setForeground(false);
+      permission.complete(true);
+      await opening;
+      await paused;
+      await Future<void>.delayed(Duration.zero);
+      expect(pauses, 1);
+      expect(created, isEmpty);
+      await session.setForeground(true);
+      expect(created.single.analysisStarts, 1);
+      expect(created.single.value.isStreamingImages, isTrue);
     },
   );
 

@@ -7,7 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:vrlizate_joystick/vrlizate_joystick.dart';
-import 'package:vrlizate_scene/vrlizate_scene.dart' show VrOpticalZoomCurve;
+import 'package:vrlizate_scene/vrlizate_scene.dart'
+    show VrHandCameraProjection, VrOpticalZoomCurve;
 
 import '../utils/constants/vr_translation_constants.dart';
 import 'vr_spatial_tracking_service.dart';
@@ -87,7 +88,7 @@ class VrPassthroughCameraSession extends ChangeNotifier
   double get desiredDisplayZoomLevel => _desiredDisplayZoomLevel;
 
   /// Zero-latency GPU residual zoom factor (`desired / committedHardware`) so
-  /// continuous `eMudra` sweeps from `0.6x` to `100x` render smoothly at 120 Hz
+  /// continuous `vMudra` sweeps from `0.6x` to `100x` render smoothly at 120 Hz
   /// while the hardware Camera2 ISP catches up asynchronously.
   double get gpuResidualZoomScale {
     if (_currentZoomLevel <= 0.01 || !_desiredDisplayZoomLevel.isFinite) {
@@ -484,18 +485,15 @@ class VrPassthroughCameraSession extends ChangeNotifier
   bool _lastAnalysisEnabled = false;
   bool _lastHandsFastPath = false;
   void _onAnalysisSettingsChanged() {
-    final desired =
-        !_disposed &&
-        _foreground &&
-        _desiredLens != null &&
-        _analysisServices.any((s) => s.shouldRunVisorImageStream);
+    // Releasing the camera invalidates tracking and notifies this listener.
+    // Reacquisition reads fresh settings in _syncImageAnalysis.
+    if (_controller == null || _desiredLens == null) return;
+    final desired = _analysisServices.any((s) => s.shouldRunVisorImageStream);
     final handsFastPath = _analysisServices.any(
-      (s) =>
-          s.visualTracking.handDetectionEnabled &&
-          !s.visualTracking.bodyDetectionEnabled &&
-          !s.visualTracking.markerDetectionEnabled,
+      (s) => s.visualTracking.dedicatedHandMode,
     );
-    if (desired != _lastAnalysisEnabled || handsFastPath != _lastHandsFastPath) {
+    if (desired != _lastAnalysisEnabled ||
+        handsFastPath != _lastHandsFastPath) {
       unawaited(_reconcile());
     }
   }
@@ -507,10 +505,7 @@ class VrPassthroughCameraSession extends ChangeNotifier
         _foreground &&
         _analysisServices.any((s) => s.shouldRunVisorImageStream);
     final handsFastPath = _analysisServices.any(
-      (s) =>
-          s.visualTracking.handDetectionEnabled &&
-          !s.visualTracking.bodyDetectionEnabled &&
-          !s.visualTracking.markerDetectionEnabled,
+      (s) => s.visualTracking.dedicatedHandMode,
     );
     _lastAnalysisEnabled = enabled;
     _lastHandsFastPath = handsFastPath;
@@ -568,6 +563,8 @@ class VrPassthroughCameraSession extends ChangeNotifier
     _controller = null;
     _lens = null;
     _lastAnalysisEnabled = false;
+    _lastHandsFastPath = false;
+    _lastConfiguredIntervalMs = -1;
     for (final service in _analysisServices) {
       service.visualTracking.invalidateStream(
         'Cámara cerrada; requiere calibración',
@@ -612,16 +609,40 @@ class VrPassthroughCameraSession extends ChangeNotifier
 /// before BoxFit.cover applies its crop.
 @visibleForTesting
 Size vrPassthroughPreviewSize(CameraValue value) {
-  final orientation = value.isRecordingVideo
-      ? (value.recordingOrientation ?? value.deviceOrientation)
-      : (value.previewPauseOrientation ??
-            value.lockedCaptureOrientation ??
-            value.deviceOrientation);
+  final orientation = _previewOrientation(value);
   final landscape =
       orientation == DeviceOrientation.landscapeLeft ||
       orientation == DeviceOrientation.landscapeRight;
   final preview = value.previewSize ?? const Size(640, 480);
   return landscape ? preview : Size(preview.height, preview.width);
+}
+
+DeviceOrientation _previewOrientation(CameraValue value) => value.isRecordingVideo
+    ? (value.recordingOrientation ?? value.deviceOrientation)
+    : (value.previewPauseOrientation ??
+          value.lockedCaptureOrientation ??
+          value.deviceOrientation);
+
+/// Selects observations registered to the texture actually shown in both eyes.
+VrHandCameraProjection vrPassthroughHandProjection(
+  VrSpatialTrackingService service,
+) {
+  if (service.unifiedArCoreMrEnabled && service.arCorePassthroughTextureId != null) {
+    return service.arCoreHandProjection;
+  }
+  final session = activeSharedPassthroughCameraSession;
+  final camera = session?.controllerFor(CameraLensDirection.back);
+  if (camera == null || !camera.value.isInitialized ||
+      camera.value.isPreviewPaused || camera.value.previewSize == null) {
+    return const VrHandCameraProjection.empty();
+  }
+  final residual = session!.gpuResidualZoomScale;
+  return service.visualTracking.previewHands(
+    cameraName: camera.description.name,
+    orientation: _previewOrientation(camera.value),
+    previewSize: vrPassthroughPreviewSize(camera.value),
+    zoom: (residual - 1).abs() > 0.005 ? residual : 1,
+  );
 }
 
 /// Physical camera texture shared by stereo eyes. This is a single camera

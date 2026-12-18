@@ -3,10 +3,12 @@ import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
 import 'package:vector_math/vector_math.dart' as vm;
-import 'package:vrlizate/vrlizate.dart' show VrHandLandmarks21;
+import 'package:vrlizate/vrlizate.dart' show ControllerHand, VrHandLandmarks21;
 import 'package:vrlizate_joystick/vrlizate_joystick.dart';
+import 'package:vrlizate_scene/vrlizate_scene.dart' show VrHandCameraProjection;
 
 import 'vr_visual_marker_pose.dart';
 import 'vr_marker_orientation_resolver.dart';
@@ -17,8 +19,8 @@ import 'vr_marker_orientation_resolver.dart';
 class VrVisualTrackingSession extends ChangeNotifier {
   VrVisualTrackingSession({
     VrVisionInferenceClient? client,
-    @visibleForTesting int Function()? monotonicMicroseconds,
-  }) : _client = client ?? VrVisionInferenceClient() {
+    int Function()? monotonicMicroseconds,
+  }) : _client = client ?? VrVisionInferenceClient(compactHandLandmarks: true) {
     _nowUs = monotonicMicroseconds ?? () => _clock.elapsedMicroseconds;
   }
 
@@ -28,8 +30,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
   final _clock = Stopwatch()..start();
   late final int Function() _nowUs;
   final _bodyGate = VrBodyPoseGate();
-  final _budget = VrVisionInferenceBudget();
-  final _handBudget = VrVisionInferenceBudget.handTracking();
+  final _schedule = VrVisionInferenceSchedule();
   final _calibrator = VrPlanarCameraCalibrator();
   final _orientationResolver = VrMarkerOrientationResolver();
   bool _orientationVerified = false;
@@ -42,10 +43,24 @@ class VrVisualTrackingSession extends ChangeNotifier {
   List<VrHandLandmarks21> _detectedHands = const <VrHandLandmarks21>[];
   int _lastBodyUs = -2000000;
   int _lastHandsUs = -2000000;
+  int? _handFrameUs;
+
+  /// Monotonic image time of the last hand frame delivered by this session.
+  int? get lastHandFrameCaptureUs => _handFrameUs;
+  int _handCaptureUs = -2000000;
+  String? _handSource;
+  DeviceOrientation? _handOrientation;
+  Size _handImageSize = Size.zero;
+  VrHandCameraProjection? _previewProjection;
   int _lastMarkerUs = -1000000, _sequence = 0;
   void Function(List<VrHandLandmarks21> hands, int timestampMicros)?
   onHandsDetected;
   int _thermalRetryUs = 0;
+  bool _handInferencePausedByHeat = false;
+
+  /// Native hand inference reported thermal backoff. It may be retried after
+  /// the deadline; only a successful hand result confirms it is running again.
+  bool get handInferencePausedByHeat => _handInferencePausedByHeat;
   int _epoch = 0;
   Timer? _watchdog;
   String? _signature;
@@ -66,26 +81,72 @@ class VrVisualTrackingSession extends ChangeNotifier {
   bool get bodyDetectionEnabled => _bodyDetectionEnabled;
   bool get markerDetectionEnabled => _markerDetectionEnabled;
   bool get handDetectionEnabled => _handDetectionEnabled;
+  bool get _wantHands => _handDetectionEnabled && _client.supportsHandDetection;
   bool get hasAnalysisWork =>
       _enabled &&
       _nowUs() >= _thermalRetryUs &&
       (_bodyDetectionEnabled ||
-          _handDetectionEnabled ||
+          _wantHands ||
           (_markerDetectionEnabled && _marker != null));
   List<VrHandLandmarks21> get detectedHands =>
       _enabled && _handDetectionEnabled && (_nowUs() - _lastHandsUs < 750000)
       ? _detectedHands
       : const <VrHandLandmarks21>[];
-  bool get _isDedicatedHandMode =>
-      _handDetectionEnabled &&
+
+  int get remainingPreviewHandUs => _handSource == null || _detectedHands.isEmpty
+      ? 0
+      : 250000 - (_nowUs() - _handCaptureUs);
+
+  /// Only observations from the same upright rear-camera buffer as the preview.
+  /// Different stream aspect ratios need the native sensor crop to register.
+  VrHandCameraProjection previewHands({
+    required String cameraName,
+    required DeviceOrientation orientation,
+    required Size previewSize,
+    required double zoom,
+    BoxFit fit = BoxFit.cover,
+  }) {
+    final age = _nowUs() - _handCaptureUs;
+    if (!_enabled || !_handDetectionEnabled || _frameMirrored ||
+        age < 0 || age >= 250000 || _handSource != 'visor:$cameraName' ||
+        _handOrientation != orientation || previewSize.isEmpty ||
+        _handImageSize.isEmpty || _detectedHands.isEmpty) {
+      return const VrHandCameraProjection.empty();
+    }
+    final aspectError =
+        (_handImageSize.aspectRatio / previewSize.aspectRatio - 1).abs();
+    if (aspectError > 0.005) return const VrHandCameraProjection.empty();
+    final cached = _previewProjection;
+    if (cached != null && cached.imageSize == previewSize &&
+        cached.zoom == zoom && cached.fit == fit) {
+      return cached;
+    }
+    final best = <ControllerHand, VrHandLandmarks21>{};
+    for (final hand in _detectedHands) {
+      if (hand.confidence > (best[hand.hand]?.confidence ?? -1)) {
+        best[hand.hand] = hand;
+      }
+    }
+    List<Offset> points(ControllerHand side) =>
+        best[side]?.landmarks.map((p) => Offset(p.x, p.y)).toList() ?? const [];
+    return _previewProjection = VrHandCameraProjection(
+      imageSize: previewSize,
+      left: points(ControllerHand.left),
+      right: points(ControllerHand.right),
+      zoom: zoom,
+      fit: fit,
+    );
+  }
+
+  bool get dedicatedHandMode =>
+      _wantHands &&
       !_bodyDetectionEnabled &&
       !(_markerDetectionEnabled && _marker != null);
-  VrVisionInferenceBudget get _activeBudget =>
-      _isDedicatedHandMode ? _handBudget : _budget;
 
   int get acceptedBodyProposals => _bodyAccepted;
   int get rejectedBodyProposals => _bodyRejected;
-  double get analysisMaxHz => _activeBudget.effectiveMaxHz;
+  double get analysisMaxHz =>
+      _wantHands ? _schedule.handMaxHz : _schedule.sceneMaxHz;
   Map<dynamic, dynamic>? get bodyResult =>
       _enabled &&
           _bodyDetectionEnabled &&
@@ -141,8 +202,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
     _bodyDetectionEnabled = value;
     _bodyResult = null;
     _bodyGate.reset();
-    _budget.reset();
-    _handBudget.reset();
+    _schedule.reset();
     _epoch++;
     _client.cancelPendingResults();
     _setProcessingEnabled(
@@ -159,11 +219,11 @@ class VrVisualTrackingSession extends ChangeNotifier {
     if (_disposed || value == _handDetectionEnabled) return;
     _handDetectionEnabled = value;
     if (!value) {
+      _handInferencePausedByHeat = false;
       _detectedHands = const <VrHandLandmarks21>[];
       _lastHandsUs = -2000000;
     }
-    _budget.reset();
-    _handBudget.reset();
+    _schedule.reset();
     _epoch++;
     _client.cancelPendingResults();
     _setProcessingEnabled(
@@ -179,6 +239,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
   void setEnabled(bool value) {
     if (_disposed || value == _markerDetectionEnabled) return;
     _markerDetectionEnabled = value;
+    _schedule.reset();
     _pose = null;
     _corners = null;
     _frameMirrored = false;
@@ -225,6 +286,9 @@ class VrVisualTrackingSession extends ChangeNotifier {
       return;
     }
     _marker = value;
+    _epoch++;
+    _client.cancelPendingResults();
+    _schedule.reset();
     _pose = null;
     _corners = null;
     _distanceValidated = false;
@@ -248,14 +312,17 @@ class VrVisualTrackingSession extends ChangeNotifier {
     _epoch++;
     _client.cancelPendingResults();
     _bodyGate.reset();
-    _budget.reset();
-    _handBudget.reset();
-    _thermalRetryUs = 0;
+    _schedule.reset();
+    // Changing lenses invalidates observations, not the device's cooldown.
     _pose = null;
     _corners = null;
     _bodyResult = null;
     _frameMirrored = false;
-    _thermalRetryUs = 0;
+    _handSource = null;
+    _previewProjection = null;
+    _detectedHands = const [];
+    _handFrameUs = null;
+    _handInferencePausedByHeat = false;
     _signature = null;
     _profile = null;
     _distanceValidated = false;
@@ -288,8 +355,13 @@ class VrVisualTrackingSession extends ChangeNotifier {
       invalidateStream('Geometría nueva; requiere calibración');
       _signature = signature;
     }
-    final budget = _activeBudget;
-    if (!budget.tryStart(now)) {
+    final request = _schedule.tryStart(
+      now,
+      hands: _wantHands,
+      pose: _bodyDetectionEnabled,
+      marker: _markerDetectionEnabled && _marker != null,
+    );
+    if (request == null) {
       _dropped++;
       return;
     }
@@ -303,23 +375,26 @@ class VrVisualTrackingSession extends ChangeNotifier {
           orientation: orientation,
           sourceId: 'visor:${camera.name}',
           sequence: sequence,
-          detectPose: _bodyDetectionEnabled,
-          detectMarker: _markerDetectionEnabled && _marker != null,
-          detectHands: _handDetectionEnabled,
+          detectPose: request.pose,
+          detectMarker: request.marker,
+          detectHands: request.hands,
         );
         if (_disposed || !_enabled || epoch != _epoch) return;
         _acceptResult(
-          _resolveOrientation(result, image, rotation),
+          request.marker
+              ? _resolveOrientation(result, image, rotation)
+              : result,
           sampledAtUs: now,
+          orientation: orientation,
+          poseRequested: request.pose,
+          markerRequested: request.marker,
         );
       } finally {
-        budget.recordCompletion(
+        _schedule.recordCompletion(
           startedUs: now,
           finishedUs: _nowUs(),
-          confirmedBody:
-              _bodyResult?['present'] == true ||
-              _detectedHands.isNotEmpty ||
-              markerVisible,
+          handPresent: _handFrameUs == now && _detectedHands.isNotEmpty,
+          bodyOrMarkerPresent: bodyResult?['present'] == true || markerVisible,
         );
       }
     }());
@@ -329,7 +404,8 @@ class VrVisualTrackingSession extends ChangeNotifier {
   void acceptResultForTesting(
     Map<String, dynamic> result, {
     int? sampledAtUs,
-  }) => _acceptResult(result, sampledAtUs: sampledAtUs);
+    DeviceOrientation? orientation,
+  }) => _acceptResult(result, sampledAtUs: sampledAtUs, orientation: orientation);
 
   Map<String, dynamic> _resolveOrientation(
     Map<String, dynamic> result,
@@ -383,13 +459,26 @@ class VrVisualTrackingSession extends ChangeNotifier {
     return {...result, 'markers': updated};
   }
 
-  void _acceptResult(Map<String, dynamic> result, {int? sampledAtUs}) {
+  void _acceptResult(
+    Map<String, dynamic> result, {
+    int? sampledAtUs,
+    DeviceOrientation? orientation,
+    bool poseRequested = true,
+    bool markerRequested = true,
+  }) {
+    _handSource = null;
+    _previewProjection = null;
     if (result['status'] == 'thermal_backoff') {
+      _handInferencePausedByHeat = _handDetectionEnabled;
       final delay = result['retryAfterMs'];
       final retryMs = delay is num && delay.isFinite
-          ? delay.toInt().clamp(2000, 10000)
+          ? delay.toInt().clamp(2000, 60000)
           : 2000;
-      _thermalRetryUs = _nowUs() + retryMs * 1000;
+      final now = _nowUs();
+      _thermalRetryUs = now + retryMs * 1000;
+      _schedule.deferFor(now, retryAfterUs: retryMs * 1000);
+      _detectedHands = const [];
+      _handFrameUs = null;
       _bodyGate.reset();
       _corners = null;
       _pose = null;
@@ -407,6 +496,7 @@ class VrVisualTrackingSession extends ChangeNotifier {
       return;
     }
     _thermalRetryUs = 0;
+    final wasMirrored = _frameMirrored;
     _frameMirrored = result['mirrored'] == true;
     if (_frameMirrored) _distanceValidated = false;
     _inferences++;
@@ -416,8 +506,8 @@ class VrVisualTrackingSession extends ChangeNotifier {
         : null;
     final width = result['imageWidth'], height = result['imageHeight'];
     final body = result['pose'];
-    _bodyResult = null;
-    if (_bodyDetectionEnabled && body is Map) {
+    if (poseRequested) _bodyResult = null;
+    if (poseRequested && _bodyDetectionEnabled && body is Map) {
       final landmarks = VrBodyLandmark.fromNative(
         body['landmarks'],
         imageWidth: width is int ? width : 0,
@@ -444,21 +534,24 @@ class VrVisualTrackingSession extends ChangeNotifier {
         'acceptanceReason': gate.reason,
         'stableFrames': gate.stableFrames,
       });
-      _lastBodyUs = _nowUs();
+      _lastBodyUs = sampledAtUs ?? _nowUs();
       if (!kReleaseMode && _nowUs() - _lastDiagnosticsUs >= 5000000) {
         _lastDiagnosticsUs = _nowUs();
         debugPrint(
           '[VisorInference] count=$_inferences raw=${gate.rawCount} '
           'accepted=${gate.accepted} reason=${gate.reason} '
           'acceptedTotal=$_bodyAccepted rejectedTotal=$_bodyRejected '
-          'nativeMs=$_inferenceMs intervalUs=${_budget.intervalUs}',
+          'nativeMs=$_inferenceMs intervalUs=${_schedule.sceneIntervalUs}',
         );
       }
-    } else {
+    } else if (poseRequested) {
       _bodyGate.reset();
     }
     if (_handDetectionEnabled) {
       final rawHands = result['hands'];
+      if (rawHands is List && result['handsStatus'] == 'ok') {
+        _handInferencePausedByHeat = false;
+      }
       final tsUs = sampledAtUs ?? _nowUs();
       if (rawHands is List) {
         final parsed = <VrHandLandmarks21>[];
@@ -472,9 +565,30 @@ class VrVisualTrackingSession extends ChangeNotifier {
           }
         }
         _detectedHands = List<VrHandLandmarks21>.unmodifiable(parsed);
-        _lastHandsUs = _nowUs();
+        _lastHandsUs = tsUs;
+        if (width is int && height is int && width > 0 && height > 0 &&
+            result['handsStatus'] == 'ok' && result['mirrored'] == false &&
+            result['coordinateSpace'] == 'rotation_corrected_input_pixels' &&
+            result['sourceId'] is String) {
+          _handCaptureUs = tsUs;
+          _handSource = result['sourceId'] as String?;
+          _handOrientation = orientation;
+          _handImageSize = Size(width.toDouble(), height.toDouble());
+        }
+        _handFrameUs = tsUs;
         onHandsDetected?.call(_detectedHands, tsUs);
       }
+    }
+    // An omitted detector hasn't observed a negative frame. Leave the last QR
+    // data at its original capture time, so the existing expiry still applies.
+    if (!markerRequested) {
+      if (wasMirrored != _frameMirrored) {
+        _pose = null;
+        _corners = null;
+        _orientationVerified = false;
+      }
+      notifyListeners();
+      return;
     }
     _pose = null;
     _corners = null;

@@ -1,3 +1,5 @@
+import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vrlizate_tracking/session/vr_visual_tracking_session.dart';
 import 'package:vrlizate_tracking/session/vr_visual_marker_pose.dart';
@@ -6,6 +8,48 @@ import 'package:vector_math/vector_math.dart' as vm;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('only a fresh hand from this rear preview and orientation is registered', () {
+    var now = 1000000;
+    final s = VrVisualTrackingSession(monotonicMicroseconds: () => now);
+    addTearDown(s.dispose);
+    s.setHandDetectionEnabled(true);
+    final result = <String, dynamic>{
+      'imageWidth': 640, 'imageHeight': 480, 'mirrored': false,
+      'coordinateSpace': 'rotation_corrected_input_pixels', 'sourceId': 'visor:0',
+      'handsStatus': 'ok',
+      'hands': [
+        {'handedness': 'right', 'score': .99,
+         'landmarks': List.filled(21, {'x': .8, 'y': .2, 'z': 0})},
+      ],
+    };
+    void submit(Map<String, dynamic> frame) => s.acceptResultForTesting(
+      frame, sampledAtUs: now, orientation: DeviceOrientation.landscapeLeft,
+    );
+    List<Offset> preview({
+      DeviceOrientation orientation = DeviceOrientation.landscapeLeft,
+      String camera = '0', Size size = const Size(1280, 960),
+    }) => s.previewHands(
+      cameraName: camera, orientation: orientation, previewSize: size, zoom: 1,
+    ).right;
+    submit(result);
+    expect(preview().first.dx, closeTo(.8, .000001));
+    expect(preview().first.dy, closeTo(.2, .000001));
+    expect(preview(camera: '1'), isEmpty);
+    expect(preview(orientation: DeviceOrientation.landscapeRight), isEmpty);
+    expect(preview(size: const Size(1280, 720)), isEmpty);
+    now += 250000;
+    expect(preview(), isEmpty);
+    submit({...result, 'sourceId': 'joystick:0'});
+    expect(preview(), isEmpty);
+    submit({...result, 'mirrored': true});
+    expect(preview(), isEmpty);
+    submit(result);
+    submit({...result, 'hands': []});
+    expect(preview(), isEmpty);
+    submit(result);
+    s.invalidateStream('Camera closed');
+    expect(preview(), isEmpty);
+  });
   test(
     'thermal pause is not absence and temporarily stops image analysis work',
     () {
@@ -31,6 +75,42 @@ void main() {
       expect(s.metricPoseReady, isFalse);
     },
   );
+  test('hand-only thermal pause persists until successful inference or stream teardown', () {
+    var now = 100000;
+    final session = VrVisualTrackingSession(monotonicMicroseconds: () => now);
+    addTearDown(session.dispose);
+    session.setHandDetectionEnabled(true);
+    const paused = {
+      'status': 'thermal_backoff',
+      'thermalStatus': 3,
+      'retryAfterMs': 10000,
+    };
+    session.acceptResultForTesting(paused);
+    expect(session.handInferencePausedByHeat, isTrue);
+    expect(session.bodyResult, isNull);
+    now += 10000001;
+    expect(session.hasAnalysisWork, isTrue);
+    expect(session.handInferencePausedByHeat, isTrue);
+    session.acceptResultForTesting({
+      'status': 'inference_error',
+      'handsStatus': 'error',
+      'hands': [],
+    });
+    expect(session.handInferencePausedByHeat, isTrue);
+    session.acceptResultForTesting({
+      'status': 'ok',
+      'handsStatus': 'ok',
+      'hands': [],
+    });
+    expect(session.handInferencePausedByHeat, isFalse);
+    session.acceptResultForTesting(paused);
+    session.invalidateStream('Camera closed');
+    expect(session.handInferencePausedByHeat, isFalse);
+    expect(session.hasAnalysisWork, isFalse);
+    now += 10000000;
+    expect(session.hasAnalysisWork, isTrue);
+  });
+
   test('QR and body consumers can be enabled independently', () {
     final s = VrVisualTrackingSession();
     addTearDown(s.dispose);
@@ -210,6 +290,91 @@ void main() {
       },
     ],
   };
+  testWidgets(
+    'mixed visor keeps fresh body and QR results between hand frames',
+    (tester) async {
+      var now = 0;
+      const channel = MethodChannel('vrlizate/vision_inference');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final session = VrVisualTrackingSession(monotonicMicroseconds: () => now);
+      final calls = <Map<dynamic, dynamic>>[];
+      final samples = <int>[];
+      session.onHandsDetected = (_, stamp) => samples.add(stamp);
+      session.setHandDetectionEnabled(true);
+      session.setEnabled(true);
+      expect(session.dedicatedHandMode, isTrue); // No configured marker yet.
+      session.setMarkerConfiguration(
+        const VrTrackingMarkerConfiguration(markerId: id),
+      );
+      expect(session.dedicatedHandMode, isFalse);
+      session.setBodyDetectionEnabled(true);
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'capabilities') {
+          return {'supportsYuv420Planes': true};
+        }
+        calls.add(call.arguments as Map);
+        return {
+          if (calls.length == 1) ...frame(id),
+          'status': 'ok',
+          'handsStatus': 'ok',
+          'hands': [],
+          'pose': {'status': 'ok', 'present': false, 'landmarks': []},
+        };
+      });
+      const camera = CameraDescription(
+        name: '0',
+        lensDirection: CameraLensDirection.back,
+        sensorOrientation: 0,
+      );
+      // ignore: deprecated_member_use
+      final image = CameraImage.fromPlatformData({
+        'width': 640,
+        'height': 480,
+        'format': 35,
+        'planes': [
+          for (final w in [640, 320, 320])
+            {
+              'bytes': Uint8List(w * w * 3 ~/ 4),
+              'bytesPerRow': w,
+              'bytesPerPixel': 1,
+            },
+        ],
+      });
+      Future<void> submit(int us) async {
+        now = us;
+        session.ingestFrame(image, camera, DeviceOrientation.portraitUp);
+        await tester.pump();
+      }
+
+      try {
+        await submit(0);
+        expect(session.markerVisible, isTrue);
+        expect(calls.single['detectPose'], isTrue);
+        expect(calls.single['detectMarker'], isTrue);
+        final body = session.bodyResult;
+        expect(body, isNotNull);
+        await submit(33333);
+        await submit(66667);
+        expect(calls, hasLength(2));
+        expect(calls.last['detectHands'], isTrue);
+        expect(calls.last['detectPose'], isFalse);
+        expect(calls.last['detectMarker'], isFalse);
+        expect(samples, [0, 66667]);
+        expect(session.markerVisible, isTrue);
+        expect(session.bodyResult, same(body));
+        expect(session.rejectedBodyProposals, 1);
+        await submit(533333);
+        expect(calls.last['detectMarker'], isTrue);
+        expect(session.markerVisible, isFalse);
+        expect(session.rejectedBodyProposals, 2);
+      } finally {
+        session.dispose();
+        messenger.setMockMethodCallHandler(channel, null);
+      }
+    },
+  );
+
   test(
     'reset diagnostics retain actual loss instead of subsequent empty invalidations',
     () {

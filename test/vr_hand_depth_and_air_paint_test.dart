@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vector_math/vector_math.dart' as vm;
-import 'package:vrlizate/vrlizate.dart' show ControllerHand, VrHandLandmarks21;
+import 'package:vrlizate/vrlizate.dart'
+    show ControllerHand, VrHandLandmarks21, VrPinchFinger;
 import 'package:vrlizate_tracking/vrlizate_tracking.dart';
 
 List<vm.Vector3> _handLandmarks({
@@ -27,6 +28,59 @@ List<vm.Vector3> _handLandmarks({
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final left in VrPinchFinger.values) {
+    final right = VrPinchFinger.values.reversed.elementAt(left.index);
+    test('independent thumb contacts ${left.name} and ${right.name}', () {
+      const profile = VrCameraFovProfile.unverifiedStandard;
+      final fusion = VrDualDeviceHandFusionEngine(initialVisorProfile: profile);
+      VrHandLandmarks21 hand(ControllerHand side, VrPinchFinger finger) {
+        final points = _handLandmarks(
+          cx: side == ControllerHand.left ? .32 : .68,
+          cy: .45,
+          palmSpan: .18,
+        );
+        points[finger.tipLandmarkIndex] = points[4] + vm.Vector3(.01, 0, 0);
+        // Weaker simultaneous contact must remain available to PinchType.
+        final other = VrPinchFinger.values[(finger.index + 1) % 4];
+        points[other.tipLandmarkIndex] = points[4] + vm.Vector3(.06, 0, 0);
+        return VrHandLandmarks21(
+          hand: side,
+          landmarks: points,
+          measuredPinchDepthMeters: .47, // ARCore samples only the index pair.
+        );
+      }
+      final hands = [
+        hand(ControllerHand.left, left),
+        hand(ControllerHand.right, right),
+      ];
+      fusion.updateVisorLandmarkedHands(timestampMicros: 1000000, hands: hands);
+      final frame = fusion.sampleFusedHands(nowMicros: 1000000)!;
+      for (final source in hands) {
+        final local = source.hand == ControllerHand.left;
+        final sample = (local ? frame.left : frame.right)!;
+        final finger = local ? left : right;
+        final other = VrPinchFinger.values[(finger.index + 1) % 4];
+        expect(sample.activePinchFinger, finger);
+        expect(sample.pinchStrengthFor(finger), 1);
+        expect(sample.pinchStrengthFor(other), inExclusiveRange(.7, .8));
+        final index = sample.pinchTipHeadRelativeMeters;
+        final contact = sample.primaryPinchTipHeadRelativeMeters;
+        final uv = source.pinchMidpointUv(finger);
+        final expected = profile.projectUvToHeadRelativeMeters(
+          uv.x,
+          uv.y,
+          depthMeters: finger == VrPinchFinger.indexFinger
+              ? -index.z
+              : sample.palmDepthMeters,
+        );
+        expect(contact.distanceTo(expected), lessThan(.00001));
+        if (finger != VrPinchFinger.indexFinger) {
+          expect(index.z, lessThan(contact.z - .04));
+        }
+      }
+    });
+  }
 
   test(
     'palm-span metric depth responds to closer vs farther hands and computes exact pinch tip',
@@ -86,6 +140,29 @@ void main() {
     },
   );
 
+  test('Air Paint ignores a thumb-middle contact on either hand', () {
+    const now = 1000000;
+    final service = VrSpatialTrackingService(
+      observeLifecycle: false,
+      monotonicMicroseconds: () => now,
+    );
+    addTearDown(service.dispose);
+    service.setAirPaintEnabled(true);
+    VrHandLandmarks21 hand(ControllerHand side) {
+      final points = _handLandmarks(cx: .5, cy: .45, palmSpan: .18);
+      points[12] = points[4].clone();
+      return VrHandLandmarks21(hand: side, landmarks: points, timestampMicros: now);
+    }
+    service.visualTracking.onHandsDetected?.call([
+      hand(ControllerHand.left),
+      hand(ControllerHand.right),
+    ], now);
+    final sample = service.sampleTrackedHands()!;
+    expect(sample.left!.maxPinchStrength, 1);
+    expect(sample.right!.maxPinchStrength, 1);
+    expect(service.airPaintStrokes, isEmpty);
+  });
+
   test(
     'Air Paint records live strokes from pinch tip and bumps airPaintRevision on every point',
     () {
@@ -133,7 +210,7 @@ void main() {
   );
 
   test(
-    'dedicated hand-detection mode switches visualTracking analysisMaxHz to ~15-30 Hz',
+    'mixed detection keeps the hand rate and returns to the body rate without hands',
     () {
       final session = VrVisualTrackingSession();
       addTearDown(session.dispose);
@@ -142,7 +219,9 @@ void main() {
       session.setHandDetectionEnabled(true);
       expect(session.analysisMaxHz, greaterThanOrEqualTo(15.0));
       session.setBodyDetectionEnabled(true);
-      // Heavy ML Kit body pose falls back to conservative 1 Hz budget.
+      // Hand frames continue independently between expensive pose requests.
+      expect(session.analysisMaxHz, greaterThanOrEqualTo(15.0));
+      session.setHandDetectionEnabled(false);
       expect(session.analysisMaxHz, closeTo(1.0, 0.01));
     },
   );

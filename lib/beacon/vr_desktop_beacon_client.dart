@@ -711,7 +711,8 @@ class VrDesktopBeaconClient extends ChangeNotifier {
     final datagram = VrDesktopBeaconWire.encodeAuthenticatedJson(
       kind: VrDesktopBeaconWire.visorFeedbackKind,
       key: _sessionKey!,
-      payload: fb.toJson(includeCapabilities: includeCaps),
+      payload: fb.toJson(includeCapabilities: includeCaps)
+        ..['handClockUs'] = _clockUs(),
     );
     try {
       _socket?.send(datagram, _stationAddress!, _stationPort!);

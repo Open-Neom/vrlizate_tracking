@@ -1,29 +1,115 @@
 # vrlizate_tracking
 
-Multi-camera 6DoF optical fiducial PnP tracking, **Estación Faro** 3-device spatial coordinator (Desktop/PC + Smartphone Visor + Smartphone Joystick), optical passthrough feeds, camera calibration, tri-camera spatial inspector HUDs, and `VrDeviceProfiler` for **VRlizate SDK**.
+![Arquitectura de vrlizate_tracking](doc/overview.png)
 
-## Features
+Seguimiento espacial **6DoF** óptico por marcadores fiduciales (PnP), **Estación Faro** de 3 nodos (PC/Mac + Smartphone Visor + Smartphone Mando), realidad mixta con passthrough ARCore/ARKit, cinemática anatómica de manos (Monado-Mercury + HaWoR 180 ms), fusión tri-cámara y perfilador de dispositivo (`VrDeviceProfiler`) para el **VRlizate SDK** (`v1.0.0`).
 
-- **Clean-Room Optical Fiducial & PnP Pose (`VrVisualMarkerPoseSolver`, `VrMarkerOrientationResolver`, `VrVisualTrackingSession`):** Homography + iterative Gauss-Newton PnP refinement, Savitzky-Golay velocity estimation, Huber IRLS multi-view triangulation, and One-Euro filtering in pure Dart.
-- **Estación Faro (`VrDesktopBeaconStation`, `VrDesktopBeaconClient`, `VrTriNodeDepthSolver`):** Coordinates a personal computer as an optional 3rd spatial node and LAN relay over authenticated `VRB1` UDP (`dart:io`).
-- **Optical Passthrough, Unified ARCore MR & 3-Camera Hand Fusion (`VrPassthroughCameraFeed`, `VrSpatialTrackingService`, `VrDualDeviceHandFusionEngine`, `VrStereoSpatialInspectorHud`):** Unified ARCore 6DoF SLAM + Passthrough + Depth Occlusion Grid, 30 Hz MediaPipe 21-point hand landmarking with Monado-Mercury anatomical kinematics & HaWoR 180 ms dropout infill, Fisheye 120° FOV verification, Room Guardian, Air Paint, and 3-camera hand/eMudra fusion (Visor + Joystick + Desktop Faro).
-- **Device Capability Profiling (`VrDeviceProfiler`):** Catalog-backed quality tier selection and optional Android refresh-rate / Wi-Fi band inspection.
+> Versión actual: **1.0.0**. Consulta [CHANGELOG.md](CHANGELOG.md). Convierte dispositivos cotidianos en un ecosistema espacial escalable **1D → 2D → 3D**.
 
-## Platform, Native Channel & Sensing Contract
+---
 
-`vrlizate_tracking` does not bundle native ARCore, ARKit, Apple Vision, or acoustic sonar engines inside `android/` or `ios/` folders. Integrators should distinguish pure-Dart algorithms, standard/bundled camera plugins, host-supplied native channels, and simulation generators:
+## ¿Qué resuelve y cuándo usarlo?
 
-| Subsystem | SDK Entry Points | Runtime / Plugin Contract | Behavior in a Standalone SDK Host |
+- **6DoF métrico en smartphones sin sensores dedicados (`VrVisualMarkerPoseSolver`):** calcula posición y orientación 3D en milímetros a partir de marcadores fiduciales planos usando homografía + refinamiento Gauss-Newton PnP y filtro One-Euro en Pure Dart.
+- **Estación Faro 3D en casa (`VrDesktopBeaconStation` / `VrDesktopBeaconClient`):** usa una laptop o PC con webcam como tercer nodo óptico y relevador LAN por UDP autenticado (`VRB1`), desbloqueando seguimiento 6DoF de cuerpo y manos.
+- **Realidad Mixta y fusión tri-cámara (`VrSpatialTrackingService`, `VrDualDeviceHandFusionEngine`):** une VIO/SLAM del visor, cámara del segundo teléfono y Estación Faro para mantener seguimiento continuo de manos y vMudras.
+- **Calidad automática por hardware (`VrDeviceProfiler`):** recomienda presets gráficos y monitorea capacidades del equipo (tasa de refresco, banda Wi-Fi y presupuesto de cámara).
+
+---
+
+## Instalación
+
+```yaml
+dependencies:
+  vrlizate_tracking: ^1.0.0
+  vector_math: ^2.1.4
+```
+
+---
+
+## Ejemplos de implementación
+
+Consulta los 3 escenarios verificables en [example/vrlizate_tracking_example.dart](example/vrlizate_tracking_example.dart).
+
+### 1. Generar y leer etiquetas fiduciales milimétricas (`VrFiducialTagSpec`)
+
+```dart
+import 'package:vrlizate_tracking/vrlizate_tracking.dart';
+
+const visorTag = VrFiducialTagSpec(
+  node: VrFiducialNodeKind.visor,
+  markerSizeMm: 48.0,
+);
+final qrPayload = visorTag.toUri().toString(); // vrlizate://tag?node=visor&mm=48
+final decoded = VrFiducialTagSpec.tryParse(qrPayload);
+```
+
+### 2. Resolver pose 6DoF métrica por PnP óptico (`VrVisualMarkerPoseSolver`)
+
+```dart
+import 'package:vector_math/vector_math.dart' as vm;
+import 'package:vrlizate_tracking/vrlizate_tracking.dart';
+
+const calibration = VrMarkerFrameCalibration(
+  fx: 900.0, fy: 900.0, cx: 640.0, cy: 360.0,
+  verifiedForFrame: true,
+);
+const solver = VrVisualMarkerPoseSolver();
+final pose = solver.solve(
+  corners: detectedImageCorners, // TL, TR, BR, BL en píxeles
+  markerWidthMeters: 0.10,
+  markerHeightMeters: 0.10,
+  calibration: calibration,
+);
+if (pose.metricPoseReady) {
+  print('Distancia real: ${pose.translationMeters.z.toStringAsFixed(3)} m');
+}
+```
+
+### 3. Iniciar Estación Faro física (sin asistencia sintética)
+
+```dart
+final station = VrDesktopBeaconStation();
+station.setSyntheticAssistEnabled(false); // Obligatorio para estación física real
+// Arranca red LAN primero (relevo inmediato del mando) y activa la webcam aparte:
+await station.start(enableWebcam: false);
+```
+
+---
+
+## Contrato de plataforma, canales nativos y sensores
+
+`vrlizate_tracking` no empaqueta motores nativos ARCore, ARKit ni Apple Vision propios; cada subsistema declara su contrato y degradación limpia:
+
+| Subsistema | Puntos de entrada | Contrato de runtime / plugin | Comportamiento en host standalone |
 | --- | --- | --- | --- |
-| **Optical PnP & Multi-View Math** | `VrVisualMarkerPoseSolver`, `VrFiducialTagCodec`, `VrTriNodeDepthSolver`, `VrEMudraEngine` | Pure Dart | Runs in any Dart/Flutter isolate when fed calibrated intrinsics and marker/keypoint observations. |
-| **Estación Faro LAN Transport** | `VrDesktopBeaconStation`, `VrDesktopBeaconClient` | `dart:io` (`RawDatagramSocket`, `HttpServer`) | Supported on Dart VM / native targets (Android, iOS, macOS, Windows, Linux); **not** available on Flutter Web. |
-| **Android Camera Frame Budget** | `camera` + `camera_android_camerax` (`0.7.4+8` bundled in SDK `dependencyPackages`) | `vrlizate/camera_analysis_budget` | Bundled in the SDK distribution for Android camera stream admission control. |
-| **Native 6DoF VIO / SLAM Bridge** | `VrSpatialTrackingService` (`vrlizate/spatial_tracking` + `vrlizate/spatial_tracking/poses`) | **Host-supplied** native ARCore/ARKit bridge or custom `VrSpatialTrackingPlatform` | Catches `MissingPluginException`, cancels stale `EventChannel` epochs, and reports `'unavailable'`. Live camera heuristics without calibrated extrinsics are **not** promoted into physical 6DoF room poses. |
-| **Ultrasonic TW-ToF Ranging** | `VrSpatialTrackingService` (`vrlizate/ultrasonic_sonar`) | **Host-supplied** native audio chirp I/O | Marks sonar unavailable on `MissingPluginException` / 2 s timeout and continues without acoustic ranging. |
-| **Desktop Webcam Pose & Voice** | `MethodChannelVrDesktopVisionPlatform` (`vrlizate/desktop_beacon_vision` + `/frames`), `MethodChannelVrDesktopVoicePlatform` (`vrlizate/desktop_beacon_voice` + `/events`) | **Host-supplied** desktop runner (e.g. macOS `AVCaptureSession` + Apple `Vision` / `SFSpeechRecognizer`) or injected platform interface | `isSupported()` returns `false` on `MissingPluginException` / 2 s timeout. |
-| **Device Capability Inspection** | `VrDeviceProfiler` (`vrlizate/device_capabilities`) | Optional Android host `MethodChannel` | Falls back to conservative `medium` tier with `status: 'missing_plugin'` after 900 ms timeout or `MissingPluginException`. |
-| **Synthetic / Diagnostic Generators** | `VrSyntheticDesktopVisionGenerator`, `VrSpatialTrackingService` simulation helpers | Pure Dart deterministic test/UI fixtures | Explicitly intended for headless testing, inspector previews, and UI exercises — **never** a substitute for physical camera/SLAM measurements or hardware FPS certification. |
+| **PnP óptico y matemática multi-vista** | `VrVisualMarkerPoseSolver`, `VrFiducialTagCodec`, `VrTriNodeDepthSolver`, `VrVMudraEngine` | Pure Dart | Corre en cualquier isolate Dart/Flutter con intrínsecos calibrados. |
+| **Transporte LAN Estación Faro** | `VrDesktopBeaconStation`, `VrDesktopBeaconClient` | `dart:io` (`RawDatagramSocket`, `HttpServer`) | Android, iOS, macOS, Windows y Linux (**no** Flutter Web). |
+| **Presupuesto de cámara Android** | `camera` + `camera_android_camerax` (`vrlizate/camera_analysis_budget`) | Incluido en `dependencyPackages` del SDK | Controla admisión de frames en Android. |
+| **Puente VIO / SLAM 6DoF** | `VrSpatialTrackingService` (`vrlizate/spatial_tracking`) | Puente nativo ARCore/ARKit del host o `VrSpatialTrackingPlatform` | Atrapa `MissingPluginException`, reporta `'unavailable'` y nunca promueve heurísticas sin calibrar a 6DoF físico. |
+| **Sonar ultrasónico TW-ToF** | `VrSpatialTrackingService` (`vrlizate/ultrasonic_sonar`) | Canal nativo de audio chirp del host | Marca sonar no disponible tras timeout de 2 s y continúa normal. |
+| **Visión y voz en escritorio** | `MethodChannelVrDesktopVisionPlatform`, `MethodChannelVrDesktopVoicePlatform` | Runner desktop (p. ej. macOS `AVCaptureSession` + `Vision`) | `isSupported()` retorna `false` limpiamente si no está enlazado. |
+| **Perfilador de dispositivo** | `VrDeviceProfiler` (`vrlizate/device_capabilities`) | Canal Android opcional | Cae al perfil conservador `medium` tras 900 ms. |
+| **Generadores sintéticos** | `VrSyntheticDesktopVisionGenerator` | Fixtures deterministas Pure Dart | Solo para pruebas headless e inspectores UI — nunca para certificar tracking físico. |
 
-## License
+---
 
-Apache License 2.0 — see `LICENSE`.
+## Protocolo de manos en Estación Faro y compatibilidad `VRB1`
+
+- En una estación física usa `setSyntheticAssistEnabled(false)` y arranca con `enableWebcam: false` para habilitar primero el relevo de red del joystick; la cámara desktop se activa por separado.
+- En modo autónomo la estación requiere dos frames recientes y distintos con ambas muñecas, postura de índice resuelta y confianza `>= 0.58` antes de pedir al mando pausar su propia cámara.
+- El visor rechaza entradas de dedo con antigüedad `>= 250 ms`. Los paquetes `VRB1` mantienen **140 bytes** (o **157 bytes** extendidos cuando el visor envía `handClockUs` autenticado y existen observaciones físicas nuevas de muñeca, protegidos por la misma etiqueta de autenticación).
+
+---
+
+## Verificación
+
+```sh
+flutter analyze
+flutter test
+flutter test test/vr_faro_hand_contract_test.dart test/vr_beacon_session_start_test.dart
+```
+
+## Licencia
+
+Apache License 2.0 — consulta [LICENSE](LICENSE).

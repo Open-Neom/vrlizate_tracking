@@ -104,6 +104,10 @@ class VrBeaconDeadReckoningGate {
     _receivedHeadVel.setZero();
   }
 
+  /// Render-only projection of the most recent measured pose.
+  double handProjectionSeconds(int ageUs) =>
+      ageUs <= 500 ? 0 : _effectiveDt(ageUs * 1e-6);
+
   double _effectiveDt(double rawDtSeconds) {
     if (!rawDtSeconds.isFinite || rawDtSeconds <= 0.0) return 0.0;
     final clamped = rawDtSeconds.clamp(0.0, maxExtrapolationSeconds);
@@ -171,6 +175,8 @@ class VrBeaconDeadReckoningGate {
     }
 
     final lastHandUs = _lastTransmittedHandCaptureUs;
+    // A native frame is unique even if its wrist position is unchanged.
+    if (candidate.hasHandTiming) return _commitTransmit(candidate, nowMicros);
     if (candidate.hasFreshHandCapture &&
         (lastHandUs == null || nowMicros - lastHandUs >= _handCaptureIntervalUs)) {
       return _commitTransmit(candidate, nowMicros);

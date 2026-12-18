@@ -132,8 +132,16 @@ class VrSpatialTrackingService extends ChangeNotifier
           captureUs <= _lastVisorCameraCaptureUs!) {
         return;
       }
+      final now = _nowUs;
+      // Camera frames share this service's monotonic clock. External providers
+      // can supply a source-specific identifier, for which only receipt is known.
+      final localCapture = captureUs == visualTracking.lastHandFrameCaptureUs
+          ? captureUs
+          : now;
+      if (localCapture > now || localCapture < 0) return;
       _lastVisorCameraCaptureUs = captureUs;
-      _onVisorHandsDetected(hands);
+      _scheduleHandProjectionExpiry(visualTracking.remainingPreviewHandUs);
+      _onVisorHandsDetected(hands, capturedAtUs: localCapture);
     };
   }
 
@@ -147,7 +155,9 @@ class VrSpatialTrackingService extends ChangeNotifier
   final _poses = StreamController<VrSpatialPose>.broadcast(sync: true);
   // Keep acquisition times comparable when a world replaces its tracking service.
   static final _clock = Stopwatch()..start();
-  final visualTracking = VrVisualTrackingSession();
+  late final visualTracking = VrVisualTrackingSession(
+    monotonicMicroseconds: () => _nowUs,
+  );
   late final VrDesktopBeaconClient beaconClient = VrDesktopBeaconClient(
     monotonicMicroseconds: () => _nowUs,
   );
@@ -201,7 +211,7 @@ class VrSpatialTrackingService extends ChangeNotifier
   );
   final VrSyntheticLidarScanner syntheticLidarScanner =
       VrSyntheticLidarScanner();
-  final VrEMudraEngine eMudraEngine = VrEMudraEngine();
+  final VrVMudraEngine vMudraEngine = VrVMudraEngine();
   final VrHeadPoseFusion headPoseFusion = VrHeadPoseFusion();
   final VrRoomBoundaryGuardian roomGuardian = VrRoomBoundaryGuardian();
   final VrDeviceThermalGovernor deviceThermalGovernor =
@@ -225,13 +235,20 @@ class VrSpatialTrackingService extends ChangeNotifier
   double? _latestArCoreDepthMeters;
   VrRoomDepthGrid? _latestDepthGrid;
   int? _arCorePassthroughTextureId;
+  int? _registeredHandTextureId;
+  int _arCoreHandCaptureUs = -250000;
+  VrHandCameraProjection _arCoreHandProjection = const VrHandCameraProjection.empty();
+  Timer? _projectionExpiryTimer;
+  int _projectionDeadlineUs = 0;
+  int _scheduledProjectionExpiryUs = 0;
   bool _arCoreRoomScanningEnabled = false;
   bool _unifiedArCoreMrEnabled = false;
   final VrSpatialWindowManager spatialWindowManager = VrSpatialWindowManager();
-  VrEMudraFusionState _latestEMudraState = VrEMudraFusionState.idle;
+  VrVMudraFusionState _latestVMudraState = VrVMudraFusionState.idle;
+  (int?, int?, int?, int?, int?)? _lastVMudraCaptures;
   bool _showSpatialBoundingBoxes = false;
   bool _preferUltraWideCamera = true;
-  bool _eMudraControlEnabled = true;
+  bool _vMudraControlEnabled = true;
   double _minAvailableCameraZoom = 0.6;
   double _maxAvailableCameraZoom = 100.0;
   double _currentCameraZoomRatio = 0.6;
@@ -266,6 +283,10 @@ class VrSpatialTrackingService extends ChangeNotifier
   int? _lastVisorCameraCaptureUs;
   List<VrHandLandmarks21> _latestVisorLandmarks = const [];
   int _lastBeaconSolutionUs = -1;
+  static bool _recentBeacon(int stamp, int now) =>
+      stamp >= 0 && now >= stamp && now - stamp < 250000;
+
+  int? _legacyBeaconOffsetUs;
   int _lastBeaconLeftCaptureUs = -1;
   int _lastBeaconRightCaptureUs = -1;
 
@@ -429,6 +450,7 @@ class VrSpatialTrackingService extends ChangeNotifier
 
   void _clearOpticalEvidence() {
     dualHandFusion.reset();
+    _arHandsHeatPaused = false;
     _clearJoystickHandEvidence();
     _lastVisorHandFrameUs = null;
     _lastVisorLandmarksUs = null;
@@ -437,6 +459,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     _visorHandDetected = false;
     _visorHandStreak = 0;
     _lastBeaconSolutionUs = -1;
+    _legacyBeaconOffsetUs = null;
     _lastBeaconLeftCaptureUs = -1;
     _lastBeaconRightCaptureUs = -1;
   }
@@ -498,14 +521,18 @@ class VrSpatialTrackingService extends ChangeNotifier
   /// smartphone rendering adapts comfortably to active hand reach or desk range.
   double get recommendedFocusDistanceMeters {
     final sol = beaconClient.isConnected ? beaconClient.latestSolution : null;
-    if (sol != null) {
-      if (sol.rightHandConfidence >= 0.35 || sol.leftHandConfidence >= 0.35) {
-        final rz = sol.rightHandConfidence >= 0.35
-            ? (-sol.rightHandRelHead.z)
-            : 0.72;
-        final lz = sol.leftHandConfidence >= 0.35
-            ? (-sol.leftHandRelHead.z)
-            : 0.72;
+    final nowUs = _nowUs;
+    if (sol != null && !sol.isSyntheticSimulation &&
+        _recentBeacon(_lastBeaconSolutionUs, nowUs)) {
+      final right =
+          sol.rightHandConfidence >= 0.35 &&
+          _recentBeacon(_lastBeaconRightCaptureUs, nowUs);
+      final left =
+          sol.leftHandConfidence >= 0.35 &&
+          _recentBeacon(_lastBeaconLeftCaptureUs, nowUs);
+      if (left || right) {
+        final rz = right ? -sol.rightHandRelHead.z : double.infinity;
+        final lz = left ? -sol.leftHandRelHead.z : double.infinity;
         return math.min(rz, lz).clamp(0.52, 1.45);
       }
       if (sol.hasValidSpatialObservation) {
@@ -528,6 +555,39 @@ class VrSpatialTrackingService extends ChangeNotifier
   double? get latestArCoreDepthMeters => _latestArCoreDepthMeters;
   VrRoomDepthGrid? get latestDepthGrid => _latestDepthGrid;
   int? get arCorePassthroughTextureId => _arCorePassthroughTextureId;
+  VrHandCameraProjection get arCoreHandProjection {
+    final age = _nowUs - _arCoreHandCaptureUs;
+    if (!_foreground || !_nativeRunning || !_unifiedArCoreMrEnabled ||
+        _arCorePassthroughTextureId == null ||
+        _registeredHandTextureId != _arCorePassthroughTextureId ||
+        age < 0 || age >= 250000) {
+      return const VrHandCameraProjection.empty();
+    }
+    return _arCoreHandProjection;
+  }
+
+  // Republish on expiry even if the render host and camera stop delivering
+  // events. A healthy stream extends one deadline without a timer per frame.
+  void _scheduleHandProjectionExpiry(int remainingUs) {
+    if (_disposed || remainingUs <= 0) return;
+    _projectionDeadlineUs = _nowUs + remainingUs;
+    if (_projectionExpiryTimer != null &&
+        _scheduledProjectionExpiryUs <= _projectionDeadlineUs) {
+      return;
+    }
+    _projectionExpiryTimer?.cancel();
+    _scheduledProjectionExpiryUs = _projectionDeadlineUs;
+    _projectionExpiryTimer = Timer(Duration(microseconds: remainingUs), () {
+      _projectionExpiryTimer = null;
+      if (_disposed) return;
+      final remaining = _projectionDeadlineUs - _nowUs;
+      if (remaining > 0) {
+        _scheduleHandProjectionExpiry(remaining);
+      } else {
+        _notifyListenersSafe();
+      }
+    });
+  }
   bool get arCoreRoomScanningEnabled => _arCoreRoomScanningEnabled;
   bool get unifiedArCoreMrEnabled => _unifiedArCoreMrEnabled;
   VrCameraFovProfile get visorCameraFovProfile => dualHandFusion.visorProfile;
@@ -678,6 +738,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     final changed = visualTracking.handDetectionEnabled != desired;
     visualTracking.setHandDetectionEnabled(desired);
     if (!changed) return;
+    if (!desired) _arHandsHeatPaused = false;
     var inBuildPhase = false;
     try {
       inBuildPhase =
@@ -744,23 +805,29 @@ class VrSpatialTrackingService extends ChangeNotifier
     }
   }
 
+  bool _arHandsHeatPaused = false;
+  bool get handInferencePausedByHeat =>
+      _arHandsHeatPaused || visualTracking.handInferencePausedByHeat;
+
   bool get handLandmarkerEnabled => visualTracking.handDetectionEnabled;
 
-  void _onVisorHandsDetected(List<VrHandLandmarks21> hands) {
+  void _onVisorHandsDetected(
+    List<VrHandLandmarks21> hands, {
+    required int capturedAtUs,
+  }) {
     if (_disposed || !_foreground) return;
+    _arHandsHeatPaused = false;
     _latestVisorLandmarks = hands;
-    _lastVisorLandmarksUs = hands.isEmpty ? null : _nowUs;
-    // Stamp with this service's monotonic clock so sampleFusedHands() compares
-    // timestamps within the exact same clock domain.
+    _lastVisorLandmarksUs = hands.isEmpty ? null : capturedAtUs;
     dualHandFusion.updateVisorLandmarkedHands(
-      timestampMicros: _nowUs,
+      timestampMicros: capturedAtUs,
       hands: hands,
       measuredDepthMeters: _latestArCoreDepthMeters,
       depthGrid: _latestDepthGrid,
       headPosition: _tracking ? _latestHeadPosition : null,
       headOrientation: _tracking ? _latestHeadOrientation : null,
     );
-    _evaluateTriCameraEMudras();
+    _evaluateTriCameraVMudras();
     if (_airPaintEnabled) {
       final fused = dualHandFusion.sampleFusedHands(nowMicros: _nowUs);
       if (fused != null && fused.hasTrackedHand) {
@@ -817,17 +884,12 @@ class VrSpatialTrackingService extends ChangeNotifier
     _lastAirPaintSampleUs = snapshot.timestampMicros;
     final right = snapshot.right;
     final left = snapshot.left;
+    // Air Paint is index-only. The scalar peak may belong to any digit.
     final rightStrength = right?.isTracked == true
-        ? math.max(
-            right!.pinchStrengthFor(VrPinchFinger.indexFinger),
-            right.pinchStrength,
-          )
+        ? right!.pinchStrengthFor(VrPinchFinger.indexFinger)
         : 0.0;
     final leftStrength = left?.isTracked == true
-        ? math.max(
-            left!.pinchStrengthFor(VrPinchFinger.indexFinger),
-            left.pinchStrength,
-          )
+        ? left!.pinchStrengthFor(VrPinchFinger.indexFinger)
         : 0.0;
     final VrTrackedHandSample? active;
     final double strength;
@@ -854,34 +916,21 @@ class VrSpatialTrackingService extends ChangeNotifier
   VrTrackedHandsSnapshot? sampleTrackedHands() {
     if (_disposed) return null;
 
-    // 1. Feed live Desktop Estación Faro (C_PC) 3D hands cooperatively into the
-    //    Tri-Camera Fusion Engine instead of blocking Visor (C1) & Joystick (C3).
+    // Ingest each Faro packet once, then extrapolate its position only.
+    // The pose, HUD and menus must agree on a single optical capture.
     final now = _nowUs;
-    if (beaconClient.isConnected) {
-      final beaconHands = beaconClient
-          .predictLatestSolution()
-          ?.toTrackedHandsSnapshot(
-            leftCaptureTimestampMicros: _lastBeaconLeftCaptureUs,
-            rightCaptureTimestampMicros: _lastBeaconRightCaptureUs,
-          );
-      dualHandFusion.updateDesktopBeaconHands(
-        beaconHands,
-        timestampMicros: _lastBeaconSolutionUs,
-      );
-    } else {
-      dualHandFusion.updateDesktopBeaconHands(null, timestampMicros: _nowUs);
-    }
-
-    // 2. Live Tri-Camera Hand & 4-Finger Pinch Fusion (Visor C1 + Joystick C3
-    //    + Desktop Faro C_PC) with outlier rejection, online alignment,
-    //    anti-occlusion pinch voting, and zero-cut 360° handoff.
-    //    NOTE: Never inject un-gated legacy VrEMudraEngine pinch overrides here;
-    //    vrlizate_mudras (Dhyana Gate + Micro-MLP no_gesture veto) is the single
-    //    authority for eMudra actions.
     final fused = dualHandFusion.sampleFusedHands(
-      nowMicros: _nowUs,
+      nowMicros: now,
+      projectionSeconds: beaconClient.isConnected && _lastBeaconSolutionUs >= 0
+          ? beaconClient.deadReckoning.handProjectionSeconds(now - _lastBeaconSolutionUs)
+          : 0,
     );
     if (fused != null && fused.hasTrackedHand) {
+      if (!_airPaintEnabled) {
+        _airPaintStrokeOpen = false;
+        _airPaintPinchLatched = false;
+        return fused;
+      }
       final tagged = VrTrackedHandsSnapshot(
         left: fused.left,
         right: fused.right,
@@ -933,7 +982,6 @@ class VrSpatialTrackingService extends ChangeNotifier
           captureTimestampMicros: _simulationActive ? -1 :
               (visorConfirmed ? _lastVisorHandFrameUs : _lastJoystickHandFrameUs),
           headRelativeMeters: rel,
-          pinchTipHeadRelativeMeters: rel,
           palmDepthMeters: estDepth,
           confidence: conf,
           raised: uv.y < 0.62,
@@ -955,20 +1003,40 @@ class VrSpatialTrackingService extends ChangeNotifier
 
   bool get showSpatialBoundingBoxes => _showSpatialBoundingBoxes;
   bool get preferUltraWideCamera => _preferUltraWideCamera;
-  bool get eMudraControlEnabled => _eMudraControlEnabled;
+  bool get vMudraControlEnabled => _vMudraControlEnabled;
   double get minAvailableCameraZoom => _minAvailableCameraZoom;
   double get maxAvailableCameraZoom => _maxAvailableCameraZoom;
   double get currentCameraZoomRatio => _currentCameraZoomRatio;
   double? get requestedCameraZoomRatio => _requestedCameraZoomRatio;
-  VrEMudraFusionState get latestEMudraState => _latestEMudraState;
+  VrVMudraFusionState get latestVMudraState => _latestVMudraState;
+
+  @Deprecated('Use vMudraEngine.')
+  VrVMudraEngine get eMudraEngine => vMudraEngine;
+
+  @Deprecated('Use vMudraControlEnabled.')
+  bool get eMudraControlEnabled => vMudraControlEnabled;
+
+  @Deprecated('Use latestVMudraState.')
+  VrVMudraFusionState get latestEMudraState => latestVMudraState;
+
+  @Deprecated('Use setVMudraControlEnabled.')
+  void setEMudraControlEnabled(bool value) => setVMudraControlEnabled(value);
 
   /// Live zero-waste hierarchical Tri-Camera schedule ("Lazy Wakeup" +
   /// Zoom-Aware Telephoto Shedding above `1.8x`).
   VrTriCameraSensingSchedule get activeSensingSchedule {
     final sol = beaconClient.isConnected ? beaconClient.latestSolution : null;
-    final desktopHandConf = sol == null
-        ? 0.0
-        : math.max(sol.leftHandConfidence, sol.rightHandConfidence);
+    final nowUs = _nowUs;
+    // A simulated pose, or a single tracked wrist, cannot replace a camera.
+    final desktopHandConf =
+        sol != null &&
+            !sol.isSyntheticSimulation &&
+            beaconClient.latestDirective?.offloadJoystickVisionToDesktop ==
+                true &&
+            _recentBeacon(_lastBeaconLeftCaptureUs, nowUs) &&
+            _recentBeacon(_lastBeaconRightCaptureUs, nowUs)
+        ? math.min(sol.leftHandConfidence, sol.rightHandConfidence)
+        : 0.0;
     return VrTriCameraSensingSchedule.compute(
       beaconConnected: beaconClient.isConnected,
       desktopHandConfidence: desktopHandConf,
@@ -1032,10 +1100,14 @@ class VrSpatialTrackingService extends ChangeNotifier
     notifyListeners();
   }
 
-  void setEMudraControlEnabled(bool value) {
-    if (_disposed || _eMudraControlEnabled == value) return;
-    _eMudraControlEnabled = value;
-    if (!value) eMudraEngine.reset();
+  void setVMudraControlEnabled(bool value) {
+    if (_disposed || _vMudraControlEnabled == value) return;
+    _vMudraControlEnabled = value;
+    if (!value) {
+      vMudraEngine.reset();
+      _lastVMudraCaptures = null;
+      _latestVMudraState = VrVMudraFusionState.idle;
+    }
     notifyListeners();
   }
 
@@ -1052,7 +1124,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     _minAvailableCameraZoom = minZoom;
     _maxAvailableCameraZoom = maxZoom;
     _currentCameraZoomRatio = currentZoom;
-    eMudraEngine.setNormalizedZoomBaseline(normalizedCameraZoom01);
+    vMudraEngine.setNormalizedZoomBaseline(normalizedCameraZoom01);
     if (changed) notifyListeners();
   }
 
@@ -1068,7 +1140,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     _currentCameraZoomRatio = clamped
         .clamp(_minAvailableCameraZoom, _maxAvailableCameraZoom)
         .toDouble();
-    eMudraEngine.setNormalizedZoomBaseline(normalizedCameraZoom01);
+    vMudraEngine.setNormalizedZoomBaseline(normalizedCameraZoom01);
     _syncLazyVisorStreamSchedule();
     notifyListeners();
     final session = activeSharedPassthroughCameraSession;
@@ -1086,19 +1158,48 @@ class VrSpatialTrackingService extends ChangeNotifier
     return setVisorCameraZoomRatio(target);
   }
 
-  void _evaluateTriCameraEMudras() {
-    if (_disposed || !_eMudraControlEnabled) return;
+  void _evaluateTriCameraVMudras() {
+    if (_disposed || !_vMudraControlEnabled) return;
     final now = _nowUs;
     final schedule = activeSensingSchedule;
-    final observations = <VrEMudraCameraObservation>[];
-
-    // 1. Camera 1: Smartphone Visor Ultra-Wide / Passthrough optical observation
-    //    Prefer real 21-point MediaPipe HandLandmarker signatures when active;
-    //    otherwise fall back to lower-central ergonomic ROI skin heuristic.
+    // A hand can still be drawn for continuity after its gesture has expired.
+    // Use acquisition time for both voting and the zoom filter's time step.
+    bool current(int? stamp) =>
+        _freshHandFrame(stamp, now) && now - stamp! < 250000;
+    final withinZoom = _currentCameraZoomRatio <=
+        VrTriCameraSensingSchedule.maxHandSensingZoomRatio;
     final mpHands = _latestVisorLandmarks;
-    if (mpHands.isNotEmpty && _freshHandFrame(_lastVisorLandmarksUs, now) &&
-        _currentCameraZoomRatio <=
-            VrTriCameraSensingSchedule.maxHandSensingZoomRatio) {
+    final useLandmarks =
+        withinZoom && mpHands.isNotEmpty && current(_lastVisorLandmarksUs);
+    final useRoi = withinZoom && !useLandmarks && _visorHandDetected &&
+        current(_lastVisorHandFrameUs) &&
+        VrHandRoiBounds.visorFrontalHeadsetRoi.containsUv(
+          _visorHandUv.x,
+          _visorHandUv.y,
+        );
+    final useJoystick = schedule.runJoystickPalmarAssist &&
+        _joystickHandConfidence >= 0.18 && current(_lastJoystickHandFrameUs);
+    final sol = beaconClient.isConnected ? beaconClient.latestSolution : null;
+    final hasLeft = sol != null && sol.leftHandConfidence >= 0.30 &&
+        current(_lastBeaconLeftCaptureUs);
+    final hasRight = sol != null && sol.rightHandConfidence >= 0.30 &&
+        current(_lastBeaconRightCaptureUs);
+
+    // Stick telemetry and the render loop can revisit one set of captures.
+    // Replaying it must not advance activationConfirmFrames or zoom again.
+    final captures = (
+      useLandmarks ? _lastVisorLandmarksUs : null,
+      useRoi ? _lastVisorHandFrameUs : null,
+      useJoystick ? _lastJoystickHandFrameUs : null,
+      hasLeft ? _lastBeaconLeftCaptureUs : null,
+      hasRight ? _lastBeaconRightCaptureUs : null,
+    );
+    if (_lastVMudraCaptures == captures) return;
+    _lastVMudraCaptures = captures;
+    final observations = <VrVMudraCameraObservation>[];
+
+    // 1. Prefer visor landmarks over the lower-central skin heuristic.
+    if (useLandmarks) {
       VrHandMudraSignature? leftSig;
       VrHandMudraSignature? rightSig;
       var peakConf = 0.0;
@@ -1114,62 +1215,47 @@ class VrSpatialTrackingService extends ChangeNotifier
         if (h.confidence > peakConf) peakConf = h.confidence;
       }
       observations.add(
-        VrEMudraCameraObservation(
-          cameraRole: VrEMudraCameraRole.visorUltraWide,
+        VrVMudraCameraObservation(
+          cameraRole: VrVMudraCameraRole.visorUltraWide,
           confidence: peakConf.clamp(0.45, 0.98),
           leftHand: leftSig,
           rightHand: rightSig,
-          timestampMicros: now,
+          timestampMicros: _lastVisorLandmarksUs!,
         ),
       );
-    } else {
-      final visorInRoi = VrHandRoiBounds.visorFrontalHeadsetRoi.containsUv(
-        _visorHandUv.x,
-        _visorHandUv.y,
-      );
-      if (_visorHandDetected && _freshHandFrame(_lastVisorHandFrameUs, now) &&
-          visorInRoi &&
-          _currentCameraZoomRatio <=
-              VrTriCameraSensingSchedule.maxHandSensingZoomRatio) {
-        observations.add(
-          VrEMudraCameraObservation(
-            cameraRole: VrEMudraCameraRole.visorUltraWide,
-            confidence: 0.66,
-            rightHand: VrHandMudraSignature.fromCoarsePose(
-              hand: ControllerHand.right,
-              isPinching: false,
-              isOpenPalm: _visorLiveEdgeCells >= 26,
-              depthMeters: 0.44,
-            ),
-            timestampMicros: now,
+    } else if (useRoi) {
+      observations.add(
+        VrVMudraCameraObservation(
+          cameraRole: VrVMudraCameraRole.visorUltraWide,
+          confidence: 0.66,
+          rightHand: VrHandMudraSignature.fromCoarsePose(
+            hand: ControllerHand.right,
+            isPinching: false,
+            isOpenPalm: _visorLiveEdgeCells >= 26,
+            depthMeters: 0.44,
           ),
-        );
-      }
+          timestampMicros: _lastVisorHandFrameUs!,
+        ),
+      );
     }
 
     // 2. Camera 2: Smartphone Joystick upward palmar observation (Lazy Wakeup)
-    if (schedule.runJoystickPalmarAssist && _joystickHandConfidence >= 0.18 &&
-        _freshHandFrame(_lastJoystickHandFrameUs, now)) {
+    if (useJoystick) {
       observations.add(
-        VrEMudraCameraObservation(
-          cameraRole: VrEMudraCameraRole.joystickUpward,
+        VrVMudraCameraObservation(
+          cameraRole: VrVMudraCameraRole.joystickUpward,
           confidence: (_joystickHandConfidence * 2.1).clamp(0.25, 0.82),
           rightHand: VrHandMudraSignature.fromCoarsePose(
             hand: ControllerHand.right,
             isPinching: false,
             depthMeters: 0.50,
           ),
-          timestampMicros: now,
+          timestampMicros: _lastJoystickHandFrameUs!,
         ),
       );
     }
 
     // 3. Camera 3: PC Estación Faro 60 Hz 3D hand skeleton & gesture stream
-    final sol = beaconClient.isConnected ? beaconClient.latestSolution : null;
-    final hasLeft = sol != null && sol.leftHandConfidence >= 0.30 &&
-        _freshHandFrame(_lastBeaconLeftCaptureUs, now);
-    final hasRight = sol != null && sol.rightHandConfidence >= 0.30 &&
-        _freshHandFrame(_lastBeaconRightCaptureUs, now);
     if (sol != null && (hasLeft || hasRight)) {
       final leftSig = hasLeft
           ? VrHandMudraSignature.fromCoarsePose(
@@ -1193,28 +1279,33 @@ class VrSpatialTrackingService extends ChangeNotifier
           ? (sol.rightHandRelHead - sol.leftHandRelHead).length
           : null;
       observations.add(
-        VrEMudraCameraObservation(
-          cameraRole: VrEMudraCameraRole.desktopFaro,
+        VrVMudraCameraObservation(
+          cameraRole: VrVMudraCameraRole.desktopFaro,
           confidence: math
-              .max(sol.leftHandConfidence, sol.rightHandConfidence)
+              .max(
+                hasLeft ? sol.leftHandConfidence : 0.0,
+                hasRight ? sol.rightHandConfidence : 0.0,
+              )
               .clamp(0.30, 0.98),
           leftHand: leftSig,
           rightHand: rightSig,
           bimanualSpanMeters: span,
-          timestampMicros: now,
+          timestampMicros: hasLeft && hasRight
+              ? math.min(_lastBeaconLeftCaptureUs, _lastBeaconRightCaptureUs)
+              : (hasLeft ? _lastBeaconLeftCaptureUs : _lastBeaconRightCaptureUs),
         ),
       );
     }
 
-    final fused = eMudraEngine.fuseObservations(
+    final fused = vMudraEngine.fuseObservations(
       observations,
       minZoomRatio: _minAvailableCameraZoom,
       maxZoomRatio: _maxAvailableCameraZoom,
     );
-    _latestEMudraState = fused;
+    _latestVMudraState = fused;
 
-    // Live Prana Telescope eMudra -> smoothly drives S25 Ultra 0.6x..100x zoom!
-    if (fused.activeMudra == VrCanonicalEMudra.pranaTelescopeZoom &&
+    // Live Prana Telescope vMudra -> smoothly drives S25 Ultra 0.6x..100x zoom!
+    if (fused.activeMudra == VrCanonicalVMudra.pranaTelescopeZoom &&
         _visorCameraPreviewEnabled &&
         (fused.targetZoomRatio - _currentCameraZoomRatio).abs() > 0.04) {
       unawaited(setVisorCameraZoomRatio(fused.targetZoomRatio));
@@ -1263,7 +1354,9 @@ class VrSpatialTrackingService extends ChangeNotifier
   void _onBeaconStateChanged() {
     final nowConnected = beaconClient.isConnected;
     if (!nowConnected) {
+      _legacyBeaconOffsetUs = null;
       _lastBeaconSolutionUs = _lastBeaconLeftCaptureUs = _lastBeaconRightCaptureUs = -1;
+      dualHandFusion.updateDesktopBeaconHands(null, timestampMicros: _nowUs);
       _lastBeaconRoomPos = null;
       _pendingBeaconRoomDelta.setZero();
       if (_wasBeaconConnected) {
@@ -1289,20 +1382,48 @@ class VrSpatialTrackingService extends ChangeNotifier
     _rfBeaconSamples++;
     final nowUs = _nowUs;
     _lastBeaconSolutionUs = nowUs;
-    if (!solution.hasLeftHandObservation) {
-      _lastBeaconLeftCaptureUs = -1;
-    } else if (solution.hasFreshHandCapture) {
-      _lastBeaconLeftCaptureUs = nowUs;
+    // A legacy VRB1 packet only carries the station's solution time. A
+    // running minimum offset preserves excess delay after the first sample.
+    final offset = nowUs - solution.timestampMicros;
+    final prior = _legacyBeaconOffsetUs;
+    _legacyBeaconOffsetUs = prior == null ? offset : math.min(offset, prior);
+    int stamp(bool seen, VrBeaconHandCapture? capture, int last) {
+      if (!seen || solution.isSyntheticSimulation) return -1;
+      final legacy =
+          !solution.hasHandTiming &&
+          solution.hasFreshHandCapture &&
+          prior != null;
+      final measured =
+          capture?.timestampMicros ??
+          (legacy ? solution.timestampMicros + _legacyBeaconOffsetUs! : null);
+      if (measured == null) return last;
+      if (measured < 0 || measured > nowUs || measured < last) return -1;
+      return measured;
     }
-    if (!solution.hasRightHandObservation) {
-      _lastBeaconRightCaptureUs = -1;
-    } else if (solution.hasFreshHandCapture) {
-      _lastBeaconRightCaptureUs = nowUs;
-    }
+
+    _lastBeaconLeftCaptureUs = stamp(
+      solution.hasLeftHandObservation,
+      solution.leftHandCapture,
+      _lastBeaconLeftCaptureUs,
+    );
+    _lastBeaconRightCaptureUs = stamp(
+      solution.hasRightHandObservation,
+      solution.rightHandCapture,
+      _lastBeaconRightCaptureUs,
+    );
+    dualHandFusion.updateDesktopBeaconHands(
+      solution.toTrackedHandsSnapshot(
+        leftCaptureTimestampMicros: _lastBeaconLeftCaptureUs,
+        rightCaptureTimestampMicros: _lastBeaconRightCaptureUs,
+      ),
+      timestampMicros: nowUs,
+    );
     spaceMapper.pruneStaleObjects(nowMicros: nowUs);
 
-    if (!solution.hasValidSpatialObservation) {
+    if (solution.isSyntheticSimulation ||
+        !solution.hasValidSpatialObservation) {
       _lastBeaconRoomPos = null;
+      _pendingBeaconRoomDelta.setZero();
       return;
     }
 
@@ -1392,14 +1513,14 @@ class VrSpatialTrackingService extends ChangeNotifier
       }
     }
 
-    _evaluateTriCameraEMudras();
+    _evaluateTriCameraVMudras();
     _syncLazyVisorStreamSchedule();
 
     _lastVerificationReport =
         'Estación Faro Desktop 60 Hz · d_CV=${solution.computerToVisorMeters.toStringAsFixed(2)}m · '
         'd_CJ=${solution.computerToJoystickMeters.toStringAsFixed(2)}m · '
         'd_VJ=${solution.visorToJoystickMeters.toStringAsFixed(2)}m · '
-        'eMudra=${_latestEMudraState.activeMudra.name}';
+        'vMudra=${_latestVMudraState.activeMudra.name}';
   }
   bool get hasVisibleScene => _leases > 0 && _foreground;
   String get reason => _reason;
@@ -1782,7 +1903,7 @@ class VrSpatialTrackingService extends ChangeNotifier
       rightConfidence: rightConf,
       measuredDepthMeters: _latestArCoreDepthMeters,
     );
-    _evaluateTriCameraEMudras();
+    _evaluateTriCameraVMudras();
     _triggerUltrasonicPingIfDue();
     notifyListeners();
   }
@@ -1892,6 +2013,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     bool? newHandFrame,
     Object? handFrameSource,
     int? handFrameRevision,
+    int? handFrameAgeUs,
     double? visorU,
     double? visorV,
     double? visorWidth,
@@ -1931,13 +2053,21 @@ class VrSpatialTrackingService extends ChangeNotifier
     // Old SDK callers send optical frames directly. The app marks whether a
     // controller snapshot actually carries a distinct capture from its camera.
     if (acceptHandFrame) {
+      // Only an age crosses services: the receiver and tracker Stopwatches
+      // have independent epochs. A sample predating this tracking session
+      // must clear the previous observation rather than acquiring a new age.
+      final age = handFrameAgeUs ?? 0;
+      final usable =
+          age >= 0 && age <= now && age <= dualHandFusion.freshnessMicros;
+      final captureUs = usable ? now - age : now;
       final previousHandUs = _lastJoystickHandFrameUs;
       if (previousHandUs == null ||
-          now - previousHandUs > dualHandFusion.freshnessMicros) {
+          captureUs - previousHandUs > dualHandFusion.freshnessMicros) {
         _joystickHandStreak = 0;
       }
-      _lastJoystickHandFrameUs = now;
+      _lastJoystickHandFrameUs = usable ? captureUs : null;
       final handValid =
+          usable &&
           handConfidence != null &&
           handConfidence.isFinite &&
           handConfidence > 0 &&
@@ -1946,6 +2076,7 @@ class VrSpatialTrackingService extends ChangeNotifier
           handV != null &&
           handV.isFinite;
       final leftHandValid =
+          usable &&
           leftHandConfidence != null &&
           leftHandConfidence.isFinite &&
           leftHandConfidence > 0 &&
@@ -1967,7 +2098,7 @@ class VrSpatialTrackingService extends ChangeNotifier
           );
         }
         dualHandFusion.updateJoystickLandmarkedHands(
-          timestampMicros: now,
+          timestampMicros: captureUs,
           cameraRole: _joystickActiveCameraRole,
           rightUv: handValid ? _joystickHandUv : null,
           rightConfidence: handValid ? handConfidence.clamp(0.0, 1.0) : 0.0,
@@ -1997,7 +2128,7 @@ class VrSpatialTrackingService extends ChangeNotifier
           handV.clamp(0.0, 1.0),
         );
         dualHandFusion.updateJoystickObservation(
-          timestampMicros: now,
+          timestampMicros: captureUs,
           handUv: _joystickHandUv,
           confidence: handConfidence.clamp(0.0, 1.0),
           cameraRole: _joystickActiveCameraRole,
@@ -2005,7 +2136,7 @@ class VrSpatialTrackingService extends ChangeNotifier
         );
       } else {
         dualHandFusion.updateJoystickObservation(
-          timestampMicros: now,
+          timestampMicros: captureUs,
           handUv: null,
           confidence: 0.0,
           cameraRole: _joystickActiveCameraRole,
@@ -2072,7 +2203,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     // extrinsics or reliable depth. Do not convert them into physical walking,
     // room geometry, RF measurements, or a tracking pose.
     _latestBodyState = bodyFusionEngine.update(dtSeconds: dt);
-    _evaluateTriCameraEMudras();
+    _evaluateTriCameraVMudras();
     _lastVerificationReport =
         'IMU y mando activos · óptica 2D estimada · '
         'fusión $_liveFusionUpdates / omitidos $_liveFusionDropped · RF sin mediciones';
@@ -2803,19 +2934,23 @@ class VrSpatialTrackingService extends ChangeNotifier
 
   String get statusText {
     if (_enabling) return 'Comprobando cámara y compatibilidad…';
-    if (_tracking && beaconClient.isConnected) {
-      final d = beaconClient.latestSolution?.computerToVisorMeters;
-      return '6DoF + Faro Desktop IA (${d?.toStringAsFixed(2) ?? "1.50"} m)';
+    if (beaconClient.isConnected) {
+      final base = _tracking ? '6DoF del visor · Faro conectado' : 'Faro conectado';
+      final sol = beaconClient.latestSolution;
+      if (sol == null) return '$base · Solo red';
+      if (sol.isSyntheticSimulation) return '$base · Simulación';
+      final now = _nowUs;
+      bool recent(int t) => _recentBeacon(t, now);
+      final pose = sol.hasValidSpatialObservation && recent(_lastBeaconSolutionUs);
+      final hand = recent(_lastBeaconLeftCaptureUs) || recent(_lastBeaconRightCaptureUs);
+      if (!pose && !hand) return '$base · Sin observación reciente';
+      return [
+        base,
+        if (pose) 'Distancia estimada ${sol.computerToVisorMeters.toStringAsFixed(2)} m',
+        if (hand) 'Datos de mano recibidos',
+      ].join(' · ');
     }
     if (_tracking) return '6DoF activo · movimiento físico de cabeza';
-    if (beaconClient.isConnected) {
-      final d =
-          beaconClient.latestSolution?.computerToVisorMeters.toStringAsFixed(
-            2,
-          ) ??
-          '1.50';
-      return 'Estación Faro 6DoF · d_CV=$d m · Manos IA activas';
-    }
     return switch (_reason.toLowerCase()) {
       'disabled' => '3DoF · orientación y mando',
       'ready' ||
@@ -3114,8 +3249,26 @@ class VrSpatialTrackingService extends ChangeNotifier
       );
     }
     final rawArHands = raw['hands'];
-    if (rawArHands is List) {
+    if (raw['handsStatus'] == 'thermal_backoff') {
+      if (!_arHandsHeatPaused) {
+        _arHandsHeatPaused = true;
+        _registeredHandTextureId = null;
+        _latestVisorLandmarks = const [];
+        _lastVisorLandmarksUs = null;
+        _lastVisorHandFrameUs = null;
+        _visorHandDetected = false;
+        _visorHandStreak = 0;
+        dualHandFusion.clearVisorHands();
+        notifyListeners();
+      }
+    } else if (rawArHands is List) {
+      if (_arHandsHeatPaused) {
+        _arHandsHeatPaused = false;
+        notifyListeners();
+      }
       final parsedHands = <VrHandLandmarks21>[];
+      final observed = <ControllerHand, List<Offset>>{};
+      final scores = <ControllerHand, double>{};
       for (final item in rawArHands) {
         if (item is! Map) continue;
         final hand = VrHandLandmarks21.fromNativeMap(
@@ -3124,11 +3277,34 @@ class VrSpatialTrackingService extends ChangeNotifier
         );
         if (hand != null) {
           parsedHands.add(hand);
+          final uv = _finiteValues(item['previewTextureUv'], 42);
+          if (uv != null && hand.confidence > (scores[hand.hand] ?? -1)) {
+            scores[hand.hand] = hand.confidence;
+            observed[hand.hand] = List.generate(
+              21, (i) => Offset(uv[i * 2], uv[i * 2 + 1]), growable: false,
+            );
+          }
         }
+      }
+      final age = raw['handObservationAgeUs'];
+      if (observed.isNotEmpty && age is int && age >= 0 && age < 250000) {
+        _registeredHandTextureId = _arCorePassthroughTextureId;
+        _arCoreHandCaptureUs = _nowUs - age;
+        _scheduleHandProjectionExpiry(250000 - age);
+        _arCoreHandProjection = VrHandCameraProjection(
+          imageSize: const Size(1280, 720),
+          left: observed[ControllerHand.left] ?? const [],
+          right: observed[ControllerHand.right] ?? const [],
+        );
+      } else {
+        _registeredHandTextureId = null;
       }
       // Always forward even empty lists so the 180 ms kinematic FOV-edge
       // infiller bridges short dropouts and clears promptly after expiry.
-      _onVisorHandsDetected(parsedHands);
+      _onVisorHandsDetected(
+        parsedHands,
+        capturedAtUs: age is int && age >= 0 ? _nowUs - age : _nowUs,
+      );
     }
     final rawPlanes = raw['planes'];
     if (rawPlanes is List) {
@@ -3216,6 +3392,7 @@ class VrSpatialTrackingService extends ChangeNotifier
 
   void _unavailable(String reason) {
     if (_disposed) return;
+    _registeredHandTextureId = null;
     _setStatus(false, reason);
     _poses.add(
       VrSpatialPose.unavailable(
@@ -3304,6 +3481,7 @@ class VrSpatialTrackingService extends ChangeNotifier
     _enableRevision++;
     _save?.cancel();
     _watchdog?.cancel();
+    _projectionExpiryTimer?.cancel();
     beaconClient.removeListener(_onBeaconStateChanged);
     unawaited(_beaconSub?.cancel());
     unawaited(_beaconDirectiveSub?.cancel());

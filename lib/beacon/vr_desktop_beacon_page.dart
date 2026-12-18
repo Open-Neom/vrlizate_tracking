@@ -848,7 +848,7 @@ class _VrDesktopBeaconPageState extends State<VrDesktopBeaconPage> {
             ),
             const SizedBox(height: 6),
             const Text(
-              'Profundidad SDK (.vrlz/.vrlw):  <=0.35m Coral/Ámbar · 0.35–0.75m Esmeralda/Cian (Zona eMudra) · 0.75–1.50m Azul · >1.50m Violeta',
+              'Profundidad SDK (.vrlz/.vrlw):  <=0.35m Coral/Ámbar · 0.35–0.75m Esmeralda/Cian (Zona vMudra) · 0.75–1.50m Azul · >1.50m Violeta',
               style: TextStyle(fontSize: 10.5, color: Color(0xFF80DEEA)),
             ),
             const SizedBox(height: 10),
@@ -875,8 +875,10 @@ class _VrDesktopBeaconPageState extends State<VrDesktopBeaconPage> {
                 style: TextStyle(fontSize: 12.5),
               ),
               subtitle: Text(
-                _station.webcamNativeActive
+                _station.isNativeVisionLive
                     ? 'Activa (${_station.nativeVisionFramesReceived} cuadros IA · Cuerpo=${_station.latestNativeVisionFrame?.hasUpperBody == true ? "Sí" : "—"} · Manos=${(_station.latestNativeVisionFrame?.hasLeftHand == true || _station.latestNativeVisionFrame?.hasRightHand == true) ? "Sí" : "—"})'
+                    : _station.webcamNativeActive
+                    ? 'Sin cuadros recientes'
                     : 'Usa cámara de la computadora (Vision IA)',
                 style: const TextStyle(fontSize: 11),
               ),

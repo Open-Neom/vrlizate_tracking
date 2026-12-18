@@ -86,6 +86,32 @@ List<vm.Vector3> _toNormalized(List<vm.Vector3> world) {
 
 void main() {
   group('VrHandKinematicSolver (Phase 1: Monado Mercury + HaWoR)', () {
+    test(
+      'calibration tolerates a change in apparent palm scale during contact',
+      () {
+        final solver = VrHandKinematicSolver();
+        for (var i = 0; i < 180; i++) {
+          final hand = _buildMetricHand(
+            palmMeters: i < 20 || i >= 100 ? .056 : .124,
+            indexTipStretchFactor: i < 20 ? 1 : 4,
+          );
+          final sample = solver.stabilizeObserved(
+            hand: ControllerHand.right,
+            timestampMicros: (i + 1) * 33333,
+            rawLandmarks21Normalized: _toNormalized(hand),
+            rawWorldLandmarks21: hand,
+            rawHeadRelativeMeters: vm.Vector3(.1, 0, -.45),
+            rawPinchTipHeadRelativeMeters: vm.Vector3(.12, 0, -.42),
+            confidence: .92,
+          );
+          expect(
+            sample.worldLandmarks21!.every((p) => p.length.isFinite),
+            isTrue,
+          );
+        }
+      },
+    );
+
     test('One-Euro per-joint filter suppresses static tip jitter > 55%', () {
       final solver = VrHandKinematicSolver();
       final rawTips = <vm.Vector3>[];

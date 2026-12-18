@@ -6,11 +6,12 @@ import 'package:vrlizate/vrlizate.dart'
         ControllerHand,
         OneEuroFilter,
         VrCompactMudraSample,
-        VrEMudraCameraRole,
+        VrVMudraCameraRole,
         VrHandLandmarks21,
         VrHandLandmarks21GestureExt,
         VrHandPosture,
-        VrPinchFinger;
+        VrPinchFinger,
+        VrPinchTapAndTypeDetector;
 import 'package:vrlizate_scene/vrlizate_scene.dart'
     show VrRoomDepthGrid, VrTrackedHandSample, VrTrackedHandsSnapshot;
 
@@ -136,8 +137,24 @@ final class VrCameraFovProfile {
   }
 }
 
-/// Real-time comparison snapshot between the Visor world camera (Fisheye or
-/// Standard) and the paired 2D Joystick phone cameras.
+enum VrHandCameraPair {
+  visorJoystick('Visor–mando'),
+  visorFaro('Visor–Faro'),
+  joystickFaro('Mando–Faro');
+
+  const VrHandCameraPair(this.label);
+  final String label;
+}
+
+/// Error between two observed positions of the same hand in visor space.
+typedef VrHandCameraAgreement = ({
+  ControllerHand hand,
+  VrHandCameraPair pair,
+  double meters,
+  int percent,
+});
+
+/// Real-time comparison of visor, controller and Faro hand observations.
 final class VrDualDeviceHandComparison {
   const VrDualDeviceHandComparison({
     required this.visorProfile,
@@ -149,6 +166,10 @@ final class VrDualDeviceHandComparison {
     this.pcSeesRight = false,
     this.activeCameraCount = 0,
     required this.joystickCameraRole,
+    this.visorLeftMeters,
+    this.joystickLeftMeters,
+    this.pcLeftMeters,
+    this.agreements = const [],
     required this.visorRightMeters,
     required this.joystickRightMeters,
     this.pcRightMeters,
@@ -174,11 +195,18 @@ final class VrDualDeviceHandComparison {
   final bool pcSeesRight;
   final int activeCameraCount;
   final String joystickCameraRole;
+  final vm.Vector3? visorLeftMeters;
+  final vm.Vector3? joystickLeftMeters;
+  final vm.Vector3? pcLeftMeters;
   final vm.Vector3? visorRightMeters;
   final vm.Vector3? joystickRightMeters;
   final vm.Vector3? pcRightMeters;
   final vm.Vector3? fusedLeftMeters;
   final vm.Vector3? fusedRightMeters;
+  /// All comparable fresh pairs, including outliers rejected by fusion.
+  final List<VrHandCameraAgreement> agreements;
+
+  /// Maximum error across measured pairs. Null when no pair was comparable.
   final double? agreementMeters;
   final int? agreementPercent;
   final String activeFusionMode;
@@ -190,6 +218,42 @@ final class VrDualDeviceHandComparison {
   final VrHandPosture joystickRightPosture;
 
   bool get pcSeesAnyHand => pcSeesLeft || pcSeesRight;
+}
+
+const _visor = 1, _joystick = 2, _faro = 4;
+const _maxCameraSkewUs = 120000;
+
+/// Advance the filter on observations, never on a read by the HUD or either
+/// eye. An unrelated wrist, a vote expiring or a different clock cannot
+/// repeatedly smooth the same position.
+class _WristHistory {
+  final _filter = OneEuroFilter(minCutoff: 3.4, beta: 0.18);
+  (int, int, int)? _sources;
+  vm.Vector3? _position;
+  int _lastUs = -1;
+  int pressedBy = 0;
+
+  vm.Vector3 smooth(vm.Vector3 raw, int visorUs, int joyUs, int faroUs,
+      {required bool prefiltered}) {
+    final sources = (visorUs, joyUs, faroUs);
+    if (sources == _sources) return _position!;
+    final stamp = math.max(visorUs, math.max(joyUs, faroUs));
+    if (prefiltered || stamp <= _lastUs || stamp - _lastUs > 250000) {
+      _filter.reset();
+    }
+    _sources = sources;
+    _lastUs = stamp;
+    return _position = prefiltered ? raw :
+        _filter.filter(raw, DateTime.fromMicrosecondsSinceEpoch(stamp));
+  }
+
+  void reset() {
+    _filter.reset();
+    _sources = null;
+    _position = null;
+    _lastUs = -1;
+    pressedBy = 0;
+  }
 }
 
 /// Real-time dual-device (Visor Fisheye/Standard + 2D Joystick phone camera)
@@ -205,8 +269,15 @@ class VrDualDeviceHandFusionEngine {
   final int freshnessMicros;
   VrCameraFovProfile _visorProfile;
 
-  final OneEuroFilter _leftFilter = OneEuroFilter(minCutoff: 3.4, beta: 0.18);
-  final OneEuroFilter _rightFilter = OneEuroFilter(minCutoff: 3.4, beta: 0.18);
+  final _leftHistory = _WristHistory();
+  final _rightHistory = _WristHistory();
+  VrTrackedHandsSnapshot? _cached;
+  int _cachedMask = -1;
+  double _cachedPinch = 0;
+  int _lastAlignedJoystickUs = -1;
+  vm.Vector3? _pcLeftVelocity, _pcRightVelocity;
+  bool _leftTipFromVisor = false, _rightTipFromVisor = false;
+
   final OneEuroFilter _leftPinchTipFilter = OneEuroFilter(
     minCutoff: 3.8,
     beta: 0.22,
@@ -216,6 +287,7 @@ class VrDualDeviceHandFusionEngine {
     beta: 0.22,
   );
   final VrHandKinematicSolver kinematicSolver = VrHandKinematicSolver();
+  bool _visorLeftTipLocalized = false, _visorRightTipLocalized = false;
   bool _visorLeftInfilled = false;
   bool _visorRightInfilled = false;
   vm.Vector3? _lastHeadPos;
@@ -276,6 +348,8 @@ class VrDualDeviceHandFusionEngine {
   double _pcRightConf = 0.0;
   bool _pcLeftRaised = false;
   bool _pcRightRaised = false;
+  bool? _pcLeftIndexExtended;
+  bool? _pcRightIndexExtended;
   double _pcLeftPinch = 0.0;
   double _pcRightPinch = 0.0;
   VrPinchFinger? _pcLeftActiveFinger;
@@ -298,11 +372,12 @@ class VrDualDeviceHandFusionEngine {
   VrDualDeviceHandComparison? get latestComparison => _latestComparison;
 
   void updateVisorCameraProfile(VrCameraFovProfile profile) {
+    _cachedMask = -1;
     _visorProfile = profile;
   }
 
   void updateVisorCameraDevices(List<dynamic>? devices) {
-    _visorProfile = VrCameraFovProfile.fromCameraDevices(devices);
+    updateVisorCameraProfile(VrCameraFovProfile.fromCameraDevices(devices));
   }
 
   /// Estimates real metric distance (`Z`, meters) from the Visor camera to a
@@ -364,6 +439,63 @@ class VrDualDeviceHandFusionEngine {
     return palmEst;
   }
 
+  // A normalized wrist span alone only estimates depth. Allow direct touch
+  // with an in-frame tip and either a valid optical depth sample at the
+  // pinch or a metric index segment usable by VrHandLaserAim.
+  static bool _tipLocalized(VrHandLandmarks21 hand, double palmDepth) {
+    if (!hand.confidence.isFinite || hand.confidence < .30) return false;
+    bool visible(vm.Vector3 p) =>
+        p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
+    if (!visible(hand.landmarks[4]) || !visible(hand.landmarks[8])) return false;
+    final depth = hand.measuredPinchDepthMeters;
+    if (depth != null && depth >= .20 && depth <= 1.45 &&
+        (depth - palmDepth).abs() <= .22) {
+      return true;
+    }
+    final world = hand.worldLandmarks;
+    if (world == null) return false;
+    final finger = world[8].distanceToSquared(world[5]);
+    return finger > .015 * .015 && finger.isFinite &&
+        world[8].distanceToSquared(world[4]) < .24 * .24;
+  }
+
+  /// Project the winning non-index contact from this wrist's already
+  /// stabilized joints. The index midpoint and its ARCore depth remain
+  /// independent for laser aim, direct touch and Air Paint.
+  vm.Vector3? _primaryPinchTip(
+    VrPinchFinger? finger,
+    Map<VrPinchFinger, double> localStrengths,
+    List<vm.Vector3>? points,
+    List<vm.Vector3>? world,
+    double palmDepth,
+  ) {
+    // A remote-only vote cannot turn an unrelated local tip into a contact.
+    if (finger == null ||
+        finger == VrPinchFinger.indexFinger ||
+        points == null ||
+        (localStrengths[finger] ?? 0) < VrPinchTapAndTypeDetector.indexClickOpen) {
+      return null;
+    }
+    final i = finger.tipLandmarkIndex;
+    final thumb = points[4], tip = points[i];
+    bool onScreen(vm.Vector3 p) =>
+        p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
+    if (!onScreen(thumb) || !onScreen(tip)) return null;
+    var depth = palmDepth;
+    if (world != null) {
+      // Metric z is positive away from the camera. Use the same landmark
+      // center as palmCenterUv, independent of the model's world origin.
+      final palmZ = (world[0].z + world[5].z + world[9].z + world[17].z) * .25;
+      final dz = (world[4].z + world[i].z) * .5 - palmZ;
+      if (dz.isFinite && dz.abs() <= .22) depth += dz;
+    }
+    return _visorProfile.projectUvToHeadRelativeMeters(
+      (thumb.x + tip.x) * .5,
+      (thumb.y + tip.y) * .5,
+      depthMeters: depth,
+    );
+  }
+
   /// Records native 21-point MediaPipe `HandLandmarker` hands from the Visor
   /// camera, stabilizing 21-joint skeletons via [VrHandKinematicSolver]
   /// (Monado-Mercury anatomical bone lengths + One-Euro + HaWoR world-space
@@ -376,6 +508,7 @@ class VrDualDeviceHandFusionEngine {
     vm.Vector3? headPosition,
     vm.Quaternion? headOrientation,
   }) {
+    _cachedMask = -1;
     _lastVisorUs = timestampMicros;
     _lastMediaPipeHandsUs = timestampMicros;
     if (headPosition != null && headOrientation != null) {
@@ -446,6 +579,7 @@ class VrDualDeviceHandFusionEngine {
       );
       _visorLeftRaw = stabilized.headRelativeMeters;
       _visorLeftPinchTipRaw = stabilized.pinchTipHeadRelativeMeters;
+      _visorLeftTipLocalized = _tipLocalized(left, _visorLeftDepthMeters);
       _visorLeftInfilled = false;
       _visorLeftConf = cleanLeft.confidence.clamp(0.35, 1.0);
       _visorLeftFingerStrengths = cleanLeft.allPinchStrengths;
@@ -549,6 +683,7 @@ class VrDualDeviceHandFusionEngine {
       );
       _visorRightRaw = stabilized.headRelativeMeters;
       _visorRightPinchTipRaw = stabilized.pinchTipHeadRelativeMeters;
+      _visorRightTipLocalized = _tipLocalized(right, _visorRightDepthMeters);
       _visorRightInfilled = false;
       _visorRightConf = cleanRight.confidence.clamp(0.35, 1.0);
       _visorRightFingerStrengths = cleanRight.allPinchStrengths;
@@ -626,6 +761,7 @@ class VrDualDeviceHandFusionEngine {
         ? measuredDepthMeters
         : (_visorProfile.hasUltraWideFisheye ? 0.50 : 0.58);
 
+    _cachedMask = -1;
     _lastVisorUs = timestampMicros;
     _visorLeftInfilled = false;
     _visorLeftPinchTipRaw = null;
@@ -715,6 +851,7 @@ class VrDualDeviceHandFusionEngine {
     String cameraRole = 'front_upper',
     double? acousticRangeMeters,
   }) {
+    _cachedMask = -1;
     _lastJoystickUs = timestampMicros;
     _joystickRole = cameraRole;
     _joystickUsesMediaPipe21 = false;
@@ -768,6 +905,7 @@ class VrDualDeviceHandFusionEngine {
     String? leftMudraWire,
     double? acousticRangeMeters,
   }) {
+    _cachedMask = -1;
     _lastJoystickUs = timestampMicros;
     _joystickRole = cameraRole;
     _joystickUsesMediaPipe21 = true;
@@ -804,11 +942,11 @@ class VrDualDeviceHandFusionEngine {
       _joystickRightMudra =
           VrCompactMudraSample.tryParseWire(
             rightMudraWire,
-            roleOverride: VrEMudraCameraRole.joystickUpward,
+            roleOverride: VrVMudraCameraRole.joystickUpward,
           ) ??
           VrCompactMudraSample.fromCoarsePose(
             hand: ControllerHand.right,
-            cameraRole: VrEMudraCameraRole.joystickUpward,
+            cameraRole: VrVMudraCameraRole.joystickUpward,
             confidence: _joystickHandConf,
             posture: _joystickRightPosture,
             openness: _joystickRightOpenness,
@@ -843,11 +981,11 @@ class VrDualDeviceHandFusionEngine {
       _joystickLeftMudra =
           VrCompactMudraSample.tryParseWire(
             leftMudraWire,
-            roleOverride: VrEMudraCameraRole.joystickUpward,
+            roleOverride: VrVMudraCameraRole.joystickUpward,
           ) ??
           VrCompactMudraSample.fromCoarsePose(
             hand: ControllerHand.left,
-            cameraRole: VrEMudraCameraRole.joystickUpward,
+            cameraRole: VrVMudraCameraRole.joystickUpward,
             confidence: _joystickLeftConf,
             posture: _joystickLeftPosture,
             openness: _joystickLeftOpenness,
@@ -875,12 +1013,17 @@ class VrDualDeviceHandFusionEngine {
     required int timestampMicros,
   }) {
     if (beaconHands == null || !beaconHands.hasTrackedHand) {
+      if (_lastPcUs < 0) return;
+      _cachedMask = -1;
+      _lastPcUs = _pcLeftCaptureUs = _pcRightCaptureUs = -1;
+      _pcLeftVelocity = _pcRightVelocity = null;
       _pcLeftRaw = null;
       _pcRightRaw = null;
       _pcLeftConf = 0.0;
       _pcRightConf = 0.0;
       _pcLeftRaised = false;
       _pcRightRaised = false;
+      _pcLeftIndexExtended = _pcRightIndexExtended = null;
       _pcLeftPinch = 0.0;
       _pcRightPinch = 0.0;
       _pcLeftActiveFinger = null;
@@ -891,23 +1034,33 @@ class VrDualDeviceHandFusionEngine {
       _pcRightMudra = null;
       return;
     }
+    _cachedMask = -1;
     _lastPcUs = timestampMicros;
     final l = beaconHands.left;
     if (l != null && l.isTracked) {
-      _pcLeftCaptureUs = l.captureTimestampMicros ?? timestampMicros;
       _pcLeftRaw = l.headRelativeMeters;
+      _pcLeftVelocity = l.velocityMetersPerSec;
       _pcLeftConf = l.confidence.clamp(0.0, 1.0);
       _pcLeftRaised = l.raised;
-      _pcLeftPinch = l.maxPinchStrength;
-      _pcLeftActiveFinger = l.activePinchFinger;
-      _pcLeftFingerStrengths = l.resolvedFingerStrengths;
-      _pcLeftMudra = l.multiViewMudraObservations.isNotEmpty
-          ? l.multiViewMudraObservations.first
-          : null;
+      final stamp = l.captureTimestampMicros ?? timestampMicros;
+      final captureUs = stamp > timestampMicros ? -1 : stamp;
+      // Dead reckoning can move a wrist, but cannot change its finger evidence.
+      if (captureUs != _pcLeftCaptureUs) {
+        _pcLeftCaptureUs = captureUs;
+        _pcLeftIndexExtended = l.isIndexAiming ? true : l.indexExtended;
+        _pcLeftPinch = l.maxPinchStrength;
+        _pcLeftActiveFinger = l.activePinchFinger;
+        _pcLeftFingerStrengths = l.resolvedFingerStrengths;
+        _pcLeftMudra = l.multiViewMudraObservations.isNotEmpty
+            ? l.multiViewMudraObservations.first
+            : null;
+      }
     } else {
+      _pcLeftCaptureUs = -1;
       _pcLeftRaw = null;
       _pcLeftConf = 0.0;
       _pcLeftRaised = false;
+      _pcLeftIndexExtended = null;
       _pcLeftPinch = 0.0;
       _pcLeftActiveFinger = null;
       _pcLeftFingerStrengths = const <VrPinchFinger, double>{};
@@ -916,63 +1069,87 @@ class VrDualDeviceHandFusionEngine {
 
     final r = beaconHands.right;
     if (r != null && r.isTracked) {
-      _pcRightCaptureUs = r.captureTimestampMicros ?? timestampMicros;
       _pcRightRaw = r.headRelativeMeters;
+      _pcRightVelocity = r.velocityMetersPerSec;
       _pcRightConf = r.confidence.clamp(0.0, 1.0);
       _pcRightRaised = r.raised;
-      _pcRightPinch = r.maxPinchStrength;
-      _pcRightActiveFinger = r.activePinchFinger;
-      _pcRightFingerStrengths = r.resolvedFingerStrengths;
-      _pcRightMudra = r.multiViewMudraObservations.isNotEmpty
-          ? r.multiViewMudraObservations.first
-          : null;
+      final stamp = r.captureTimestampMicros ?? timestampMicros;
+      final captureUs = stamp > timestampMicros ? -1 : stamp;
+      // Dead reckoning can move a wrist, but cannot change its finger evidence.
+      if (captureUs != _pcRightCaptureUs) {
+        _pcRightCaptureUs = captureUs;
+        _pcRightIndexExtended = r.isIndexAiming ? true : r.indexExtended;
+        _pcRightPinch = r.maxPinchStrength;
+        _pcRightActiveFinger = r.activePinchFinger;
+        _pcRightFingerStrengths = r.resolvedFingerStrengths;
+        _pcRightMudra = r.multiViewMudraObservations.isNotEmpty
+            ? r.multiViewMudraObservations.first
+            : null;
+      }
     } else {
+      _pcRightCaptureUs = -1;
       _pcRightRaw = null;
       _pcRightConf = 0.0;
       _pcRightMudra = null;
       _pcRightRaised = false;
+      _pcRightIndexExtended = null;
       _pcRightPinch = 0.0;
       _pcRightActiveFinger = null;
       _pcRightFingerStrengths = const <VrPinchFinger, double>{};
     }
   }
 
-  /// Online ergonomic alignment between upward Joystick coordinates and the
-  /// Visor's head-relative frame whenever both cameras see the same hand.
-  vm.Vector3? _alignedJoystickPos(vm.Vector3? raw, vm.Vector3? visorRef, double joyConf, double visorConf) {
-    if (raw == null) return null;
-    if (visorRef != null && visorConf >= 0.45 && joyConf >= 0.35) {
-      final targetOffset = visorRef - raw;
-      if (targetOffset.length <= 0.55) {
-        final alpha = _hasJoystickAlignment ? 0.14 : 0.45;
-        _joystickToVisorOffset.x =
-            (_joystickToVisorOffset.x +
-                    (targetOffset.x - _joystickToVisorOffset.x) * alpha)
-                .clamp(-0.42, 0.42);
-        _joystickToVisorOffset.y =
-            (_joystickToVisorOffset.y +
-                    (targetOffset.y - _joystickToVisorOffset.y) * alpha)
-                .clamp(-0.42, 0.42);
-        _joystickToVisorOffset.z =
-            (_joystickToVisorOffset.z +
-                    (targetOffset.z - _joystickToVisorOffset.z) * alpha)
-                .clamp(-0.42, 0.42);
-        _hasJoystickAlignment = true;
+  // Learn a single offset for both wrists, once per new controller capture.
+  // A predicted Faro position may animate the hand, never train calibration.
+  void _alignJoystick(vm.Vector3? left, vm.Vector3? right,
+      vm.Vector3? visorL, vm.Vector3? visorR, vm.Vector3? pcL, vm.Vector3? pcR) {
+    if (_lastJoystickUs <= _lastAlignedJoystickUs) return;
+    vm.Vector3? target;
+    void observe(vm.Vector3? raw, double confidence, vm.Vector3? visor,
+        double visorConf, int visorUs, vm.Vector3? pc, double pcConf, int pcUs) {
+      if (raw == null || confidence < .35) return;
+      final reference = visor ?? pc;
+      if (reference == null || (visor != null ? visorConf : pcConf) < .45) return;
+      final referenceUs = visor != null ? visorUs : pcUs;
+      if (referenceUs < 0 || (_lastJoystickUs - referenceUs).abs() > _maxCameraSkewUs) return;
+      final delta = reference - raw;
+      if (delta.length > .55) return;
+      // Don't move a reflection close enough to turn it into a valid vote.
+      if (visor != null && pc != null &&
+          ((visor + pc) * .5 - _aligned(raw)!).length > .32) {
+        return;
       }
+      target = target == null ? delta : (target! + delta) * .5;
     }
-    return _hasJoystickAlignment ? (raw + _joystickToVisorOffset) : raw;
+    observe(left, _joystickLeftConf, visorL, _visorLeftConf,
+        _visorLeftCaptureUs, pcL, _pcLeftConf, _pcLeftCaptureUs);
+    observe(right, _joystickHandConf, visorR, _visorRightConf,
+        _visorRightCaptureUs, pcR, _pcRightConf, _pcRightCaptureUs);
+    if (target == null) return;
+    _lastAlignedJoystickUs = _lastJoystickUs;
+    final alpha = _hasJoystickAlignment ? .14 : .45;
+    _joystickToVisorOffset.addScaled(target! - _joystickToVisorOffset, alpha);
+    _joystickToVisorOffset.clampScalar(-.42, .42);
+    _hasJoystickAlignment = true;
   }
+
+  vm.Vector3? _aligned(vm.Vector3? raw) =>
+      raw != null && _hasJoystickAlignment ? raw + _joystickToVisorOffset : raw;
 
   ({
     vm.Vector3 pos,
     double conf,
     bool raised,
+    int accepted,
+    int fingers,
+    bool lostPinch,
+    double pcShare,
     double pinch,
     VrPinchFinger? activeFinger,
     Map<VrPinchFinger, double> fingerStrengths,
   })? _fuseSingleHand({
-    required OneEuroFilter filter,
-    required DateTime nowTime,
+    required _WristHistory history,
+    required int measured,
     required vm.Vector3? visorPos,
     required double visorConf,
     required double visorPinch,
@@ -991,10 +1168,10 @@ class VrDualDeviceHandFusionEngine {
     required double externalPinch,
     bool visorAlreadyKinematicFiltered = false,
   }) {
-    final obs = <({String id, vm.Vector3 pos, double weight, double conf})>[];
+    final obs = <({int id, vm.Vector3 pos, double weight, double conf})>[];
     if (visorPos != null) {
       obs.add((
-        id: 'visor',
+        id: _visor,
         pos: visorPos,
         weight: visorConf * (_visorProfile.hasUltraWideFisheye ? 1.35 : 1.05),
         conf: visorConf,
@@ -1002,7 +1179,7 @@ class VrDualDeviceHandFusionEngine {
     }
     if (pcPos != null) {
       obs.add((
-        id: 'pc',
+        id: _faro,
         pos: pcPos,
         weight: pcConf * 1.15,
         conf: pcConf,
@@ -1010,7 +1187,7 @@ class VrDualDeviceHandFusionEngine {
     }
     if (joyPos != null) {
       obs.add((
-        id: 'joystick',
+        id: _joystick,
         pos: joyPos,
         weight: joyConf * (_joystickUsesMediaPipe21 ? 0.95 : 0.70),
         conf: _joystickUsesMediaPipe21
@@ -1018,12 +1195,25 @@ class VrDualDeviceHandFusionEngine {
             : (joyConf * 1.35).clamp(0.32, 0.78),
       ));
     }
-    if (obs.isEmpty) return null;
+    if (obs.isEmpty) {
+      history.reset();
+      return null;
+    }
 
     // 3-camera outlier rejection: if 2 cameras agree closely and the 3rd
     // deviates by > 0.32 m (occluded limb / reflection), drop the outlier.
+    // A stale wrist is useful for continuity only if there is no live view.
+    // Do not let two stale predictions outvote one measured hand.
     var activeObs = obs;
-    if (obs.length == 3) {
+    // A coarse visor blob has no new finger evidence and cannot advance
+    // the held gesture clock of the paired controller.
+    final coarsePair = obs.length == 2 && visorPos != null && joyPos != null &&
+        _lastVisorUs != _lastMediaPipeHandsUs;
+    if (!coarsePair && obs.length > 1 && obs.any((o) => measured & o.id != 0) &&
+        obs.any((o) => measured & o.id == 0)) {
+      activeObs = obs.where((o) => measured & o.id != 0).toList();
+    }
+    if (activeObs.length == 3) {
       final d01 = (obs[0].pos - obs[1].pos).length;
       final d02 = (obs[0].pos - obs[2].pos).length;
       final d12 = (obs[1].pos - obs[2].pos).length;
@@ -1043,10 +1233,19 @@ class VrDualDeviceHandFusionEngine {
       }
     }
 
+    // Two cameras cannot form a majority. At distances beyond the maximum
+    // calibration offset, prefer a confident visor to an unrelated reflection.
+    if (activeObs.length == 2 && activeObs.first.id == _visor &&
+        activeObs.first.conf >= .65 &&
+        (activeObs.first.pos - activeObs.last.pos).length > .55) {
+      activeObs = [activeObs.first];
+    }
+    var accepted = 0;
     var sumW = 0.0;
     final blended = vm.Vector3.zero();
     var maxConf = 0.0;
     for (final o in activeObs) {
+      accepted |= o.id;
       blended.addScaled(o.pos, o.weight);
       sumW += o.weight;
       if (o.conf > maxConf) maxConf = o.conf;
@@ -1054,19 +1253,22 @@ class VrDualDeviceHandFusionEngine {
     blended.scale(1.0 / math.max(1e-4, sumW));
     // Avoid cascading a second One-Euro pass when 1D visor 21-pt landmarks
     // were already stabilized by VrHandKinematicSolver's world-space One-Euro.
-    final singlePreFilteredVisor =
-        visorAlreadyKinematicFiltered &&
-        activeObs.length == 1 &&
-        activeObs.first.id == 'visor';
-    final smoothed = singlePreFilteredVisor
-        ? blended.clone()
-        : filter.filter(blended, nowTime);
+    final smoothed = history.smooth(
+      blended,
+      accepted & _visor != 0 ? _lastVisorUs : -1,
+      accepted & _joystick != 0 ? _lastJoystickUs : -1,
+      accepted & _faro != 0 ? _lastPcUs : -1,
+      prefiltered: visorAlreadyKinematicFiltered && accepted == _visor,
+    );
     final multiCamBoost = activeObs.length > 1
         ? 0.05 * (activeObs.length - 1)
         : 0.0;
     final fusedConf = (maxConf + multiCamBoost).clamp(0.32, 0.99);
 
-    // Anti-occlusion 4-finger Pinch voting across all cameras seeing this hand.
+    // A spatial outlier must not vote for a different wrist. In particular,
+    // never combine a predicted pinch with the time of a fresh open hand.
+    final fingers = accepted & measured;
+    int pressing = 0;
     final fusedFingers = <VrPinchFinger, double>{
       for (final f in VrPinchFinger.values) f: 0.0,
     };
@@ -1087,16 +1289,22 @@ class VrDualDeviceHandFusionEngine {
       }
     }
 
-    if (visorPos != null) {
+    // Each source reports the peak across this wrist's four fingers. Losing
+    // the only observer of a non-index pinch must cancel it just like index.
+    const open = VrPinchTapAndTypeDetector.indexClickOpen;
+    if (fingers & _visor != 0) {
+      if (visorPinch >= open) pressing |= _visor;
       mergeFingerMap(visorFingerMap, visorPinch, visorFinger);
     }
-    if (pcPos != null) {
+    if (fingers & _faro != 0) {
+      if (pcPinch >= open) pressing |= _faro;
       mergeFingerMap(pcFingerMap, pcPinch, pcFinger);
     }
-    if (joyPos != null && joyPinch > 0.0) {
+    if (fingers & _joystick != 0 && joyPinch > 0.0) {
+      if (joyPinch >= open) pressing |= _joystick;
       mergeFingerMap(const {}, joyPinch, joyFinger);
     }
-    if (externalPinch > 0.0) {
+    if (externalPinch > 0.0 && fingers != 0) {
       mergeFingerMap(const {}, externalPinch, VrPinchFinger.indexFinger);
     }
 
@@ -1110,11 +1318,18 @@ class VrDualDeviceHandFusionEngine {
     }
     if (peakPinch < 0.25) peakFinger = null;
 
-    final raised =
-        smoothed.y > -0.22 || (pcPos != null && pcRaised);
+    final raised = smoothed.y > -0.22 || (accepted & _faro != 0 && pcRaised);
+    // Losing the only camera that observed a press is a cancellation, not
+    // evidence that the fingers opened. Latch until a new observation.
+    final lostPinch = history.pressedBy != 0 && history.pressedBy & fingers == 0;
+    history.pressedBy = pressing;
 
     return (
       pos: smoothed,
+      accepted: accepted,
+      fingers: fingers,
+      lostPinch: lostPinch,
+      pcShare: accepted & _faro == 0 ? 0.0 : pcConf * 1.15 / sumW,
       conf: fusedConf,
       raised: raised,
       pinch: peakPinch,
@@ -1129,14 +1344,92 @@ class VrDualDeviceHandFusionEngine {
   VrTrackedHandsSnapshot? sampleFusedHands({
     required int nowMicros,
     double externalPinchStrength = 0.0,
+    double projectionSeconds = 0,
   }) {
-    final visorFresh =
-        _lastVisorUs >= 0 && (nowMicros - _lastVisorUs) <= freshnessMicros;
-    final joyFresh =
-        _lastJoystickUs >= 0 && (nowMicros - _lastJoystickUs) <= freshnessMicros;
-    final pcFresh =
-        _lastPcUs >= 0 && (nowMicros - _lastPcUs) <= freshnessMicros;
+    bool fresh(int stamp) => stamp >= 0 && nowMicros >= stamp &&
+        nowMicros - stamp <= freshnessMicros;
+    bool optical(int stamp) => fresh(stamp) && nowMicros - stamp < 250000;
+    final visorFresh = fresh(_lastVisorUs);
+    final joyFresh = fresh(_lastJoystickUs);
+    final pcFresh = fresh(_lastPcUs);
+    final measuredLeft =
+        (visorFresh && !_visorLeftInfilled && optical(_visorLeftCaptureUs) ? _visor : 0) |
+        (pcFresh && optical(_pcLeftCaptureUs) ? _faro : 0) |
+        (optical(_lastJoystickUs) ? _joystick : 0);
+    final measuredRight =
+        (visorFresh && !_visorRightInfilled && optical(_visorRightCaptureUs) ? _visor : 0) |
+        (pcFresh && optical(_pcRightCaptureUs) ? _faro : 0) |
+        (optical(_lastJoystickUs) ? _joystick : 0);
+    final mask = (visorFresh ? _visor : 0) | (joyFresh ? _joystick : 0) |
+        (pcFresh ? _faro : 0) | (measuredLeft << 3) | (measuredRight << 6);
+    if (_cachedMask != mask || _cachedPinch != externalPinchStrength) {
+      _cached = _fuseObservations(nowMicros, visorFresh, joyFresh, pcFresh,
+          measuredLeft, measuredRight, externalPinchStrength);
+      _cachedMask = mask;
+      _cachedPinch = externalPinchStrength;
+    }
+    final sample = _cached;
+    if (sample == null) return null;
+    if (sample.timestampMicros == nowMicros && projectionSeconds == 0) return sample;
+    // Only the visual pose advances. Neither hold clocks nor the calibration
+    // filter depend on how often a menu, renderer or diagnostic reads them.
+    return VrTrackedHandsSnapshot(
+      timestampMicros: nowMicros,
+      sourceLabel: sample.sourceLabel,
+      left: sample.left?.projectMotion(projectionSeconds, moveTip: !_leftTipFromVisor),
+      right: sample.right?.projectMotion(projectionSeconds, moveTip: !_rightTipFromVisor),
+    );
+  }
 
+  // Use the same capture skew as alignment. Keep diagnostics independent
+  // of which cameras won the vote, so a rejected reflection stays visible.
+  List<VrHandCameraAgreement> _compareCameras({
+    required int measuredLeft,
+    required int measuredRight,
+    required vm.Vector3? visorLeft,
+    required vm.Vector3? visorRight,
+    required vm.Vector3? joyLeft,
+    required vm.Vector3? joyRight,
+    required vm.Vector3? pcLeft,
+    required vm.Vector3? pcRight,
+  }) {
+    final comparisons = <VrHandCameraAgreement>[];
+    void compare(ControllerHand hand, int measured, vm.Vector3? visor,
+        vm.Vector3? joy, vm.Vector3? pc, int visorUs, int pcUs) {
+      void add(VrHandCameraPair pair, int mask, vm.Vector3? a, vm.Vector3? b,
+          int skewUs) {
+        if (measured & mask != mask || a == null || b == null ||
+            skewUs.abs() > _maxCameraSkewUs) {
+          return;
+        }
+        final meters = a.distanceTo(b);
+        if (!meters.isFinite) return;
+        comparisons.add((
+          hand: hand,
+          pair: pair,
+          meters: meters,
+          percent: ((1.0 - meters / .40).clamp(0.0, 1.0) * 100).round(),
+        ));
+      }
+      add(VrHandCameraPair.visorJoystick, _visor | _joystick,
+          visor, joy, visorUs - _lastJoystickUs);
+      add(VrHandCameraPair.visorFaro, _visor | _faro,
+          visor, pc, visorUs - pcUs);
+      add(VrHandCameraPair.joystickFaro, _joystick | _faro,
+          joy, pc, _lastJoystickUs - pcUs);
+    }
+
+    compare(ControllerHand.left, measuredLeft, visorLeft, joyLeft, pcLeft,
+        _visorLeftCaptureUs, _pcLeftCaptureUs);
+    compare(ControllerHand.right, measuredRight, visorRight, joyRight, pcRight,
+        _visorRightCaptureUs, _pcRightCaptureUs);
+    return List<VrHandCameraAgreement>.unmodifiable(comparisons);
+  }
+
+  VrTrackedHandsSnapshot? _fuseObservations(
+    int nowMicros, bool visorFresh, bool joyFresh, bool pcFresh,
+    int measuredLeft, int measuredRight, double externalPinchStrength,
+  ) {
     final pcLeft = pcFresh ? _pcLeftRaw : null;
     final pcRight = pcFresh ? _pcRightRaw : null;
     final joyRightRaw = joyFresh ? _joystickHandRaw : null;
@@ -1154,26 +1447,25 @@ class VrDualDeviceHandFusionEngine {
         ? _visorRightRaw
         : null;
 
-    final joyRight = _alignedJoystickPos(
-      joyRightRaw,
-      visorRight ?? pcRight,
-      _joystickHandConf,
-      visorRight != null ? _visorRightConf : _pcRightConf,
-    );
-    final joyLeft = _alignedJoystickPos(
-      joyLeftRaw,
-      visorLeft ?? pcLeft,
-      _joystickLeftConf,
-      visorLeft != null ? _visorLeftConf : _pcLeftConf,
-    );
+    if (measuredLeft & _joystick != 0) {
+      _alignJoystick(
+        joyLeftRaw, joyRightRaw,
+        measuredLeft & _visor != 0 ? visorLeft : null,
+        measuredRight & _visor != 0 ? visorRight : null,
+        measuredLeft & _faro != 0 ? pcLeft : null,
+        measuredRight & _faro != 0 ? pcRight : null,
+      );
+    }
+    final joyRight = _aligned(joyRightRaw);
+    final joyLeft = _aligned(joyLeftRaw);
 
     final nowTime = DateTime.fromMicrosecondsSinceEpoch(
       nowMicros > 0 ? nowMicros : 1,
     );
 
     final leftFused = _fuseSingleHand(
-      filter: _leftFilter,
-      nowTime: nowTime,
+      history: _leftHistory,
+      measured: measuredLeft,
       visorPos: visorLeft,
       visorConf: _visorLeftConf,
       visorPinch: _visorLeftPinch,
@@ -1195,8 +1487,8 @@ class VrDualDeviceHandFusionEngine {
     );
 
     final rightFused = _fuseSingleHand(
-      filter: _rightFilter,
-      nowTime: nowTime,
+      history: _rightHistory,
+      measured: measuredRight,
       visorPos: visorRight,
       visorConf: _visorRightConf,
       visorPinch: _visorRightPinch,
@@ -1222,21 +1514,25 @@ class VrDualDeviceHandFusionEngine {
     final hasPc = pcLeft != null || pcRight != null;
     final camCount = (hasVisor ? 1 : 0) + (hasJoy ? 1 : 0) + (hasPc ? 1 : 0);
 
-    double? agreementMeters;
-    int? agreementPct;
-    if (visorRight != null && joyRight != null) {
-      agreementMeters = (visorRight - joyRight).length;
-    } else if (visorRight != null && pcRight != null) {
-      agreementMeters = (visorRight - pcRight).length;
-    } else if (pcRight != null && joyRight != null) {
-      agreementMeters = (pcRight - joyRight).length;
-    } else if (visorLeft != null && pcLeft != null) {
-      agreementMeters = (visorLeft - pcLeft).length;
-    }
-    if (agreementMeters != null) {
-      agreementPct = ((1.0 - agreementMeters / 0.40).clamp(0.0, 1.0) * 100)
-          .round();
-    }
+    final agreements = camCount < 2
+        ? const <VrHandCameraAgreement>[]
+        : _compareCameras(
+            measuredLeft: measuredLeft,
+            measuredRight: measuredRight,
+            visorLeft: visorLeft,
+            visorRight: visorRight,
+            joyLeft: joyLeft,
+            joyRight: joyRight,
+            pcLeft: pcLeft,
+            pcRight: pcRight,
+          );
+    final worst = agreements.isEmpty
+        ? null
+        : agreements.reduce((a, b) => a.meters >= b.meters ? a : b);
+    final agreementLabel = worst == null
+        ? 'Sin comparación'
+        : 'Coincidencia ${worst.percent}% '
+            '(Δ${agreements.length > 1 ? ' máx.' : ''} ${(worst.meters * 100).round()} cm)';
 
     final String fusionMode;
     final String sourceLabel;
@@ -1280,37 +1576,52 @@ class VrDualDeviceHandFusionEngine {
       VrHandPosture joyP,
       bool hasJoyHand,
       double pinch,
+      double indexPinch,
     ) {
-      if (pinch >= 0.68) return VrHandPosture.pinch;
-      if (hasVisorHand && visorP != VrHandPosture.unknown) return visorP;
-      if (hasJoyHand && joyP != VrHandPosture.unknown) return joyP;
-      return VrHandPosture.unknown;
+      final observed = hasVisorHand && visorP != VrHandPosture.unknown
+          ? visorP
+          : hasJoyHand ? joyP : VrHandPosture.unknown;
+      // A folded middle finger can touch the thumb while the index points.
+      // Keep that secondary contact available to vMudras without hiding aim.
+      if (observed == VrHandPosture.fist ||
+          (observed == VrHandPosture.pointing && indexPinch < 0.68)) {
+        return observed;
+      }
+      return pinch >= 0.68 ? VrHandPosture.pinch : observed;
     }
 
+    final visorLeftVotes = ((leftFused?.fingers ?? 0) & _visor) != 0;
+    final joyLeftVotes = ((leftFused?.fingers ?? 0) & _joystick) != 0;
+    final pcLeftVotes = ((leftFused?.fingers ?? 0) & _faro) != 0;
+    final visorRightVotes = ((rightFused?.fingers ?? 0) & _visor) != 0;
+    final joyRightVotes = ((rightFused?.fingers ?? 0) & _joystick) != 0;
+    final pcRightVotes = ((rightFused?.fingers ?? 0) & _faro) != 0;
     final fusedLeftPosture = fusePosture(
       _visorLeftPosture,
-      visorLeft != null,
+      visorLeftVotes,
       _joystickLeftPosture,
-      joyLeft != null,
+      joyLeftVotes,
       leftFused?.pinch ?? 0.0,
+      leftFused?.fingerStrengths[VrPinchFinger.indexFinger] ?? 0.0,
     );
     final fusedRightPosture = fusePosture(
       _visorRightPosture,
-      visorRight != null,
+      visorRightVotes,
       _joystickRightPosture,
-      joyRight != null,
+      joyRightVotes,
       rightFused?.pinch ?? 0.0,
+      rightFused?.fingerStrengths[VrPinchFinger.indexFinger] ?? 0.0,
     );
-    final fusedLeftOpenness = visorLeft != null && joyLeft != null
+    final fusedLeftOpenness = visorLeftVotes && joyLeftVotes
         ? (_visorLeftOpenness * 0.6 + _joystickLeftOpenness * 0.4)
-        : (visorLeft != null
+        : (visorLeftVotes
               ? _visorLeftOpenness
-              : (joyLeft != null ? _joystickLeftOpenness : 0.5));
-    final fusedRightOpenness = visorRight != null && joyRight != null
+              : (joyLeftVotes ? _joystickLeftOpenness : 0.5));
+    final fusedRightOpenness = visorRightVotes && joyRightVotes
         ? (_visorRightOpenness * 0.6 + _joystickRightOpenness * 0.4)
-        : (visorRight != null
+        : (visorRightVotes
               ? _visorRightOpenness
-              : (joyRight != null ? _joystickRightOpenness : 0.5));
+              : (joyRightVotes ? _joystickRightOpenness : 0.5));
 
     final gestureTags = <String>[
       if (leftFused != null && fusedLeftPosture != VrHandPosture.unknown)
@@ -1322,18 +1633,10 @@ class VrDualDeviceHandFusionEngine {
         gestureTags.isNotEmpty ? ' · ${gestureTags.join(' ')}' : '';
 
     final baseSummaryBadge = switch (fusionMode) {
-      'tri_camera_3d' =>
-        'Tri-Cámara Visor+Joystick+PC · Coincidencia ${agreementPct ?? 100}%'
-            '${agreementMeters != null ? ' (Δ ${(agreementMeters * 100).round()} cm)' : ''}',
-      'visor_pc_fusion' =>
-        'Visor+PC Faro · Coincidencia ${agreementPct ?? 100}%'
-            '${agreementMeters != null ? ' (Δ ${(agreementMeters * 100).round()} cm)' : ''}',
-      'fusion_2d' =>
-        'Visor+Joystick · Coincidencia ${agreementPct ?? 100}%'
-            '${agreementMeters != null ? ' (Δ ${(agreementMeters * 100).round()} cm)' : ''}',
-      'pc_joystick_fusion' =>
-        'PC Faro+Joystick · Coincidencia ${agreementPct ?? 100}%'
-            '${agreementMeters != null ? ' (Δ ${(agreementMeters * 100).round()} cm)' : ''}',
+      'tri_camera_3d' => 'Tri-Cámara Visor+Joystick+PC · $agreementLabel',
+      'visor_pc_fusion' => 'Visor+PC Faro · $agreementLabel',
+      'fusion_2d' => 'Visor+Joystick · $agreementLabel',
+      'pc_joystick_fusion' => 'PC Faro+Joystick · $agreementLabel',
       'visor_only' =>
         _visorProfile.hasUltraWideFisheye
             ? 'Solo Visor Fisheye ${_visorProfile.horizontalFovDeg.round()}°'
@@ -1356,13 +1659,17 @@ class VrDualDeviceHandFusionEngine {
       pcSeesRight: pcRight != null,
       activeCameraCount: camCount,
       joystickCameraRole: _joystickRole,
+      visorLeftMeters: visorLeft?.clone(),
+      joystickLeftMeters: joyLeft?.clone(),
+      pcLeftMeters: pcLeft?.clone(),
       visorRightMeters: visorRight?.clone(),
       joystickRightMeters: joyRight?.clone(),
       pcRightMeters: pcRight?.clone(),
       fusedLeftMeters: leftFused?.pos.clone(),
       fusedRightMeters: rightFused?.pos.clone(),
-      agreementMeters: agreementMeters,
-      agreementPercent: agreementPct,
+      agreements: agreements,
+      agreementMeters: worst?.meters,
+      agreementPercent: worst?.percent,
       activeFusionMode: fusionMode,
       summaryBadge: summaryBadge,
       timestampMicros: nowMicros,
@@ -1379,58 +1686,55 @@ class VrDualDeviceHandFusionEngine {
     if (leftFused == null && rightFused == null) return null;
 
     final mpActive =
-        (_lastMediaPipeHandsUs >= 0 &&
-            (nowMicros - _lastMediaPipeHandsUs) <= freshnessMicros) ||
+        (visorLeft != null && _visorLeftLandmarks21 != null) ||
+        (visorRight != null && _visorRightLandmarks21 != null) ||
         (hasJoy && _joystickUsesMediaPipe21);
     final effectiveSourceLabel = mpActive && !sourceLabel.contains('21 pts')
         ? '$sourceLabel · 21 pts'
         : sourceLabel;
     // Pinch tips from 21-pt Visor landmarks already went through
     // kinematicSolver.worldPinchFilter; avoid a second One-Euro cascade.
-    final leftPinchTip = visorFresh && _visorLeftPinchTipRaw != null
+    _leftTipFromVisor = ((leftFused?.accepted ?? 0) & _visor) != 0 &&
+        _visorLeftPinchTipRaw != null;
+    _rightTipFromVisor = ((rightFused?.accepted ?? 0) & _visor) != 0 &&
+        _visorRightPinchTipRaw != null;
+    final leftPinchTip = _leftTipFromVisor
         ? (_visorLeftLandmarks21 != null
-              ? _visorLeftPinchTipRaw!.clone()
+              ? _visorLeftPinchTipRaw!
               : _leftPinchTipFilter.filter(_visorLeftPinchTipRaw!, nowTime))
         : leftFused?.pos;
-    final rightPinchTip = visorFresh && _visorRightPinchTipRaw != null
+    final rightPinchTip = _rightTipFromVisor
         ? (_visorRightLandmarks21 != null
-              ? _visorRightPinchTipRaw!.clone()
+              ? _visorRightPinchTipRaw!
               : _rightPinchTipFilter.filter(_visorRightPinchTipRaw!, nowTime))
         : rightFused?.pos;
 
-    ({int latest, int shared}) captures(int? visor, int? joystick, int? faro) {
-      final first = visor ?? joystick ?? faro ?? -1;
-      return (
-        latest: math.max(visor ?? first, math.max(joystick ?? first, faro ?? first)),
-        shared: math.min(visor ?? first, math.min(joystick ?? first, faro ?? first)),
-      );
+    // Keep true timestamps for visual continuity across visor infill. An
+    // unmeasured source must never acquire a different camera's timestamp.
+    ({int latest, int shared}) captures(
+        int accepted, int measured, int visor, int faro, bool lostPinch) {
+      final v = accepted & _visor != 0 ? visor : -1;
+      final j = accepted & _joystick != 0 ? _lastJoystickUs : -1;
+      final f = measured & _faro != 0 ? faro : -1;
+      final latest = math.max(v, math.max(j, f));
+      var shared = latest;
+      if (v >= 0 && (measured & _visor != 0 || !_joystickUsesMediaPipe21)) {
+        shared = math.min(shared, v);
+      }
+      if (j >= 0 && (measured & _joystick != 0 ||
+          (measured & _visor != 0 && _lastVisorUs != _lastMediaPipeHandsUs))) {
+        shared = math.min(shared, j);
+      }
+      if (f >= 0) shared = math.min(shared, f);
+      // A frozen controller packet keeps its original (expired) clock for
+      // telemetry. Never substitute a fresh stamp for a lost pressing source.
+      final predicted = measured == 0 && nowMicros - shared < 250000;
+      return (latest: latest, shared: lostPinch || predicted ? -1 : shared);
     }
-
-    // Older Faro peers can still position the hands. Keep a prediction out of
-    // finger fusion when the visor or controller has measured finger data.
-    bool useFaroGesture(int captureUs, bool otherFingerData) =>
-        !otherFingerData ||
-        (captureUs >= 0 && nowMicros - captureUs <= freshnessMicros);
-    final useLeftFaro = pcLeft != null && useFaroGesture(
-      _pcLeftCaptureUs,
-      (visorLeft != null && _visorLeftLandmarks21 != null) ||
-          (joyLeft != null && _joystickLeftMudra != null),
-    );
-    final useRightFaro = pcRight != null && useFaroGesture(
-      _pcRightCaptureUs,
-      (visorRight != null && _visorRightLandmarks21 != null) ||
-          (joyRight != null && _joystickRightMudra != null),
-    );
-    final leftCaptures = captures(
-      visorLeft == null ? null : _visorLeftCaptureUs,
-      joyLeft == null ? null : _lastJoystickUs,
-      useLeftFaro ? _pcLeftCaptureUs : null,
-    );
-    final rightCaptures = captures(
-      visorRight == null ? null : _visorRightCaptureUs,
-      joyRight == null ? null : _lastJoystickUs,
-      useRightFaro ? _pcRightCaptureUs : null,
-    );
+    final leftCaptures = captures(leftFused?.accepted ?? 0, leftFused?.fingers ?? 0,
+        _visorLeftCaptureUs, _pcLeftCaptureUs, leftFused?.lostPinch ?? false);
+    final rightCaptures = captures(rightFused?.accepted ?? 0, rightFused?.fingers ?? 0,
+        _visorRightCaptureUs, _pcRightCaptureUs, rightFused?.lostPinch ?? false);
 
     return VrTrackedHandsSnapshot(
       left: leftFused == null
@@ -1438,8 +1742,24 @@ class VrDualDeviceHandFusionEngine {
           : VrTrackedHandSample(
               captureTimestampMicros: leftCaptures.latest,
               holdCaptureTimestampMicros: leftCaptures.shared,
+              indexExtended: pcLeftVotes ? _pcLeftIndexExtended : null,
+              requireIndexEvidence: pcLeftVotes &&
+                  _pcLeftPinch >= VrPinchTapAndTypeDetector.indexClickOpen,
               headRelativeMeters: leftFused.pos,
+              velocityMetersPerSec: leftFused.pcShare > 0
+                  ? _pcLeftVelocity! * leftFused.pcShare : null,
               pinchTipHeadRelativeMeters: leftPinchTip,
+              primaryPinchTipHeadRelativeMeters: visorLeftVotes
+                  ? _primaryPinchTip(
+                      leftFused.activeFinger,
+                      _visorLeftFingerStrengths,
+                      _visorLeftLandmarks21,
+                      _visorLeftWorldLandmarks21,
+                      _visorLeftDepthMeters,
+                    )
+                  : null,
+              hasMeasuredTip: visorLeftVotes && _leftTipFromVisor &&
+                  _visorLeftTipLocalized,
               palmDepthMeters: (-leftFused.pos.z).abs(),
               confidence: leftFused.conf,
               raised: leftFused.raised,
@@ -1448,16 +1768,16 @@ class VrDualDeviceHandFusionEngine {
               posture: fusedLeftPosture,
               openness: fusedLeftOpenness,
               fingerPinchStrengths: leftFused.fingerStrengths,
-              landmarks21Normalized: visorLeft != null
+              landmarks21Normalized: visorLeftVotes
                   ? _visorLeftLandmarks21
                   : null,
-              worldLandmarks21: visorLeft != null
+              worldLandmarks21: visorLeftVotes
                   ? _visorLeftWorldLandmarks21
                   : null,
               multiViewMudraObservations: <VrCompactMudraSample>[
-                if (joyLeft != null && _joystickLeftMudra != null)
+                if (joyLeftVotes && _joystickLeftMudra != null)
                   _joystickLeftMudra!,
-                if (useLeftFaro && _pcLeftMudra != null) _pcLeftMudra!,
+                if (pcLeftVotes && _pcLeftMudra != null) _pcLeftMudra!,
               ],
             ),
       right: rightFused == null
@@ -1465,8 +1785,24 @@ class VrDualDeviceHandFusionEngine {
           : VrTrackedHandSample(
               captureTimestampMicros: rightCaptures.latest,
               holdCaptureTimestampMicros: rightCaptures.shared,
+              indexExtended: pcRightVotes ? _pcRightIndexExtended : null,
+              requireIndexEvidence: pcRightVotes &&
+                  _pcRightPinch >= VrPinchTapAndTypeDetector.indexClickOpen,
               headRelativeMeters: rightFused.pos,
+              velocityMetersPerSec: rightFused.pcShare > 0
+                  ? _pcRightVelocity! * rightFused.pcShare : null,
               pinchTipHeadRelativeMeters: rightPinchTip,
+              primaryPinchTipHeadRelativeMeters: visorRightVotes
+                  ? _primaryPinchTip(
+                      rightFused.activeFinger,
+                      _visorRightFingerStrengths,
+                      _visorRightLandmarks21,
+                      _visorRightWorldLandmarks21,
+                      _visorRightDepthMeters,
+                    )
+                  : null,
+              hasMeasuredTip: visorRightVotes && _rightTipFromVisor &&
+                  _visorRightTipLocalized,
               palmDepthMeters: (-rightFused.pos.z).abs(),
               confidence: rightFused.conf,
               raised: rightFused.raised,
@@ -1475,16 +1811,16 @@ class VrDualDeviceHandFusionEngine {
               posture: fusedRightPosture,
               openness: fusedRightOpenness,
               fingerPinchStrengths: rightFused.fingerStrengths,
-              landmarks21Normalized: visorRight != null
+              landmarks21Normalized: visorRightVotes
                   ? _visorRightLandmarks21
                   : null,
-              worldLandmarks21: visorRight != null
+              worldLandmarks21: visorRightVotes
                   ? _visorRightWorldLandmarks21
                   : null,
               multiViewMudraObservations: <VrCompactMudraSample>[
-                if (joyRight != null && _joystickRightMudra != null)
+                if (joyRightVotes && _joystickRightMudra != null)
                   _joystickRightMudra!,
-                if (useRightFaro && _pcRightMudra != null) _pcRightMudra!,
+                if (pcRightVotes && _pcRightMudra != null) _pcRightMudra!,
               ],
             ),
       timestampMicros: nowMicros,
@@ -1492,9 +1828,31 @@ class VrDualDeviceHandFusionEngine {
     );
   }
 
+  /// Drop only local optical evidence on a sensor pause. Other devices can
+  /// continue to provide observed hands during a local thermal cooldown.
+  void clearVisorHands() {
+    _cachedMask = -1;
+    _lastVisorUs = _lastMediaPipeHandsUs = -1;
+    _visorLeftCaptureUs = _visorRightCaptureUs = -1;
+    _visorLeftInfilled = _visorRightInfilled = false;
+    _visorLeftTipLocalized = _visorRightTipLocalized = false;
+    _hasLeftDepth = _hasRightDepth = false;
+    _visorLeftRaw = _visorRightRaw = null;
+    _visorLeftPinchTipRaw = _visorRightPinchTipRaw = null;
+    _visorLeftLandmarks21 = _visorRightLandmarks21 = null;
+    _visorLeftWorldLandmarks21 = _visorRightWorldLandmarks21 = null;
+    _leftPinchTipFilter.reset();
+    _rightPinchTipFilter.reset();
+    kinematicSolver.reset();
+  }
+
   void reset() {
-    _leftFilter.reset();
-    _rightFilter.reset();
+    _cachedMask = -1;
+    _cached = null;
+    _lastAlignedJoystickUs = -1;
+    _pcLeftVelocity = _pcRightVelocity = null;
+    _leftHistory.reset();
+    _rightHistory.reset();
     _leftPinchTipFilter.reset();
     _rightPinchTipFilter.reset();
     kinematicSolver.reset();
@@ -1510,6 +1868,7 @@ class VrDualDeviceHandFusionEngine {
     _visorRightRaw = null;
     _visorLeftPinchTipRaw = null;
     _visorRightPinchTipRaw = null;
+    _visorLeftTipLocalized = _visorRightTipLocalized = false;
     _hasLeftDepth = false;
     _hasRightDepth = false;
     _visorLeftDepthMeters = 0.52;
@@ -1539,6 +1898,7 @@ class VrDualDeviceHandFusionEngine {
     _pcRightConf = 0.0;
     _pcLeftRaised = false;
     _pcRightRaised = false;
+    _pcLeftIndexExtended = _pcRightIndexExtended = null;
     _pcLeftPinch = 0.0;
     _pcRightPinch = 0.0;
     _pcLeftActiveFinger = null;

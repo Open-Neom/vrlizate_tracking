@@ -197,7 +197,7 @@ class VrBeaconJoystickControllerLink
   int _lastServerSeenUs = 0;
   int _bridgeRevision = 0;
   int _recommendedHz = 60;
-  bool _castOffloadAck = true;
+  bool _castOffloadAck = false;
   bool _visionOffloadAck = false;
   int _framesSent = 0;
   int _compactBinaryFramesSent = 0;
@@ -380,15 +380,16 @@ class VrBeaconJoystickControllerLink
       // Emit initial connected Desktop Bridge state immediately so the
       // Joystick HUD reflects 3D Set coordination right away.
       Future<void>.microtask(() {
-        if (!link._closed && !link._incoming.isClosed) {
+        if (!link._closed && !link._incoming.isClosed && link._lastDirectiveEpoch == 0) {
           link._emitIncoming(
             VrDesktopBridgeState(
               revision: ++link._bridgeRevision,
               stationConnected: true,
               stationName: invite.stationName,
-              castOffloadedToDesktop: true,
-              visionOffloadedToDesktop: true,
-              recommendedJoystickHz: 120,
+              // Connection alone proves neither camera nor video offload.
+              castOffloadedToDesktop: false,
+              visionOffloadedToDesktop: false,
+              recommendedJoystickHz: 60,
               activeDecisionSummary:
                   '3D Set activo · Coordinado por ${invite.stationName}',
             ).toJsonMessage(),
