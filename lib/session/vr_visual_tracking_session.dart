@@ -12,11 +12,12 @@ import 'package:vrlizate_scene/vrlizate_scene.dart' show VrHandCameraProjection;
 
 import 'vr_visual_marker_pose.dart';
 import 'vr_marker_orientation_resolver.dart';
+import 'package:vrlizate_commons/vrlizate_commons.dart' show VrSintReactiveMixin;
 
 /// Experimental registration of a paired public marker in the actual ML frame.
 /// Borrows the shared camera capture, including hidden tracking with visual
 /// passthrough off. This object never opens camera hardware itself.
-class VrVisualTrackingSession extends ChangeNotifier {
+class VrVisualTrackingSession extends ChangeNotifier with VrSintReactiveMixin {
   VrVisualTrackingSession({
     VrVisionInferenceClient? client,
     int Function()? monotonicMicroseconds,

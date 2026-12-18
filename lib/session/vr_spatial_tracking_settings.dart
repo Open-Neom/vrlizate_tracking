@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:sint/sint.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 import 'package:vrlizate_scene/vrlizate_scene.dart';
 
@@ -10,13 +11,12 @@ import '../beacon/vr_desktop_beacon_wire.dart';
 import 'vr_spatial_tracking_service.dart';
 import 'vr_tri_camera_live_inspector_card.dart';
 
-Future<void> openVrSpatialTrackingSettings(BuildContext context) =>
-    Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        settings: const RouteSettings(name: '/spatial-tracking-settings'),
-        builder: (_) => const VrSpatialTrackingSettingsPage(),
-      ),
-    );
+Future<void> openVrSpatialTrackingSettings(BuildContext context) async {
+  await Sint.to<void>(
+    () => const VrSpatialTrackingSettingsPage(),
+    routeName: '/spatial-tracking-settings',
+  );
+}
 
 /// Both eye viewports receive the same non-interactive fallback status.
 class VrSpatialTrackingStatusOverlay extends StatelessWidget {

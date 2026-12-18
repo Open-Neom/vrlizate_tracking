@@ -19,11 +19,12 @@ import 'vr_desktop_capabilities.dart';
 import 'vr_desktop_media_vault.dart';
 import 'vr_desktop_vision_platform.dart';
 import 'vr_tri_node_depth_solver.dart';
+import 'package:vrlizate_commons/vrlizate_commons.dart' show VrSintReactiveMixin;
 
 /// Runs inside VRlizate Desktop to turn a personal computer into an
 /// **Estación Faro** (3rd spatial sensor & AI pose node) that elevates the
 /// tracking quality of a smartphone Visor running `.vrlz` experiences.
-class VrDesktopBeaconStation extends ChangeNotifier {
+class VrDesktopBeaconStation extends ChangeNotifier with VrSintReactiveMixin {
   /// Optional host-registered local AI inference handler (e.g. `neom_ollama` /
   /// `saia_gguf` in Open Neom) used automatically by Desktop Faro stations.
   static Future<Map<String, Object?>> Function(Map<String, Object?> payload)?

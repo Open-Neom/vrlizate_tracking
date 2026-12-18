@@ -12,6 +12,7 @@ import 'package:vrlizate_apps/vrlizate_apps.dart';
 import 'vr_desktop_beacon_models.dart';
 import 'vr_desktop_capabilities.dart';
 import 'vr_fiducial_tag_codec.dart';
+import 'package:vrlizate_commons/vrlizate_commons.dart' show VrSintReactiveMixin;
 
 /// Content category hosted in the **VRlizate Desktop Bóveda LAN (`3D-VR`)**.
 enum VrVaultMediaKind {
@@ -361,7 +362,7 @@ class _VaultStoredRecord {
 ///   playable over LAN or pinnable for portable `Two-Devices VR (2D-VR)` trips.
 /// - Local Web Library (`/web`) & Dual-Eye Holographic Stereo Stream
 ///   (`/stereo/<id>`) with real-time 60 Hz 3-node head/hand parallax!
-class VrDesktopMediaVaultServer extends ChangeNotifier {
+class VrDesktopMediaVaultServer extends ChangeNotifier with VrSintReactiveMixin {
   VrDesktopMediaVaultServer({
     this.stationId = 'faro_vault',
     this.stationName = 'VRlizate Desktop Faro',

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:sint/sint.dart';
 import 'package:vrlizate_cast/vrlizate_cast.dart';
 import 'package:vrlizate_scene/vrlizate_scene.dart' show VrDepthColorPalette;
 
@@ -15,13 +16,12 @@ import 'vr_desktop_beacon_wire.dart';
 import 'vr_desktop_capabilities.dart';
 import 'vr_desktop_media_vault.dart';
 
-Future<void> openVrDesktopBeaconPage(BuildContext context) =>
-    Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        settings: const RouteSettings(name: '/desktop-beacon'),
-        builder: (_) => const VrDesktopBeaconPage(),
-      ),
-    );
+Future<void> openVrDesktopBeaconPage(BuildContext context) async {
+  await Sint.to<void>(
+    () => const VrDesktopBeaconPage(),
+    routeName: '/desktop-beacon',
+  );
+}
 
 /// Turns VRlizate Desktop into an interactive **Estación Faro** (fixed `(0,0,0)`
 /// spatial & AI tracking station) that elevates a smartphone Visor running

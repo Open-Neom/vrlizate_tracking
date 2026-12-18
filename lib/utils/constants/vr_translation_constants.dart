@@ -1,3 +1,6 @@
+import 'package:sint/sint.dart';
+import 'package:vrlizate_commons/vrlizate_commons.dart';
+
 class VrTranslationConstants {
   static const String viewer360Title = 'Video 360 Plugin example app';
   static const String chromeVrTitle = 'Chrome VR Experimental';
@@ -52,4 +55,59 @@ class VrTranslationConstants {
   static const String cameraInitializingBadge = 'Inicializando óptica…';
   static const String frustumCam1Label = 'DEMO · CÁMARA VISOR';
   static const String frustumCam2Label = 'DEMO · CÁMARA MANDO';
+
+  static const Map<String, String> esTranslations = <String, String>{
+    triCameraInspectorTitle: triCameraInspectorTitle,
+    badgeCam2FloorTitle: badgeCam2FloorTitle,
+    badgeCam3HandsTitle: badgeCam3HandsTitle,
+    badgeCam1VisorTitle: badgeCam1VisorTitle,
+    hideLiveCameraBtnLabel: hideLiveCameraBtnLabel,
+    showLiveCameraBtnLabel: showLiveCameraBtnLabel,
+    lensBackLabel: lensBackLabel,
+    lensFrontLabel: lensFrontLabel,
+    stereoHudSwitchTitle: stereoHudSwitchTitle,
+    passthroughCurtainTitle: passthroughCurtainTitle,
+    quickMix0Label: quickMix0Label,
+    quickMix35Label: quickMix35Label,
+    quickMix65Label: quickMix65Label,
+    quickMix100Label: quickMix100Label,
+    statureCalibrationTitle: statureCalibrationTitle,
+    cameraPermissionPending: cameraPermissionPending,
+    cameraSyntheticFallback: cameraSyntheticFallback,
+    cameraInitializingBadge: cameraInitializingBadge,
+  };
+
+  static const Map<String, String> enTranslations = <String, String>{
+    triCameraInspectorTitle: 'Cameras & sensing · two devices',
+    badgeCam2FloorTitle: 'CONTROLLER · REAR LENS',
+    badgeCam3HandsTitle: 'CONTROLLER · FRONT LENS',
+    badgeCam1VisorTitle: 'VISOR · PHYSICAL CAMERA',
+    hideLiveCameraBtnLabel: 'Hide visor camera',
+    showLiveCameraBtnLabel: 'Visor camera view',
+    lensBackLabel: 'Rear',
+    lensFrontLabel: 'Front',
+    stereoHudSwitchTitle: 'Show sensing HUD in both eyes',
+    passthroughCurtainTitle: 'Camera passthrough mix',
+    quickMix0Label: '0% VR World',
+    quickMix35Label: '35% Camera',
+    quickMix65Label: '65% Hybrid',
+    quickMix100Label: '100% Camera View',
+    statureCalibrationTitle: 'Height Calibration (H_user)',
+    cameraPermissionPending: 'Camera permission pending',
+    cameraSyntheticFallback: 'Camera in synthetic mode',
+    cameraInitializingBadge: 'Initializing optics…',
+  };
+
+  static void registerTranslations() {
+    VrTranslationRegistry.registerModule(
+      moduleId: 'vrlizate_tracking',
+      es: esTranslations,
+      en: enTranslations,
+    );
+  }
+
+  static String localized(String key) {
+    registerTranslations();
+    return key.tr;
+  }
 }

@@ -28,6 +28,7 @@ import 'vr_dual_device_hand_comparator.dart';
 import 'vr_passthrough_camera_feed.dart'
     show activeSharedPassthroughCameraSession;
 import 'vr_visual_tracking_session.dart';
+import 'package:vrlizate_commons/vrlizate_commons.dart' show VrSintReactiveMixin;
 
 /// Platform seam keeps native camera acquisition outside the renderer package.
 abstract interface class VrSpatialTrackingPlatform {
@@ -110,7 +111,7 @@ class AndroidVrSpatialTrackingPlatform
 /// No camera capture is started by constructing this object or enabling it on
 /// the role selector. At least one visible scene must acquire a lease.
 class VrSpatialTrackingService extends ChangeNotifier
-    with WidgetsBindingObserver
+    with VrSintReactiveMixin, WidgetsBindingObserver
     implements
         VrSpatialPoseSource,
         VrSceneRigSpatialBridge,

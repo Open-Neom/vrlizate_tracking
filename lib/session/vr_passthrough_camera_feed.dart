@@ -12,6 +12,7 @@ import 'package:vrlizate_scene/vrlizate_scene.dart'
 
 import '../utils/constants/vr_translation_constants.dart';
 import 'vr_spatial_tracking_service.dart';
+import 'package:vrlizate_commons/vrlizate_commons.dart' show VrSintReactiveMixin;
 
 /// One camera owner shared by the two stereo eyes. Different physical lenses
 /// are not opened concurrently: a requested second lens reports [busy] instead
@@ -42,7 +43,7 @@ VrPassthroughCameraSession? get activeSharedPassthroughCameraSession =>
 /// Preview remains a native texture. Optional marker analysis borrows frames
 /// from this same controller; it never acquires a second physical camera.
 class VrPassthroughCameraSession extends ChangeNotifier
-    with WidgetsBindingObserver {
+    with VrSintReactiveMixin, WidgetsBindingObserver {
   VrPassthroughCameraSession({
     this.observeLifecycle = true,
     Future<bool> Function()? permissionGranted,

@@ -14,11 +14,12 @@ import 'vr_desktop_beacon_models.dart';
 import 'vr_desktop_beacon_wire.dart';
 import 'vr_desktop_capabilities.dart';
 import 'vr_private_lan_loopback_relay.dart';
+import 'package:vrlizate_commons/vrlizate_commons.dart' show VrSintReactiveMixin;
 
 /// Runs inside the Visor smartphone's [VrSpatialTrackingService] to discover,
 /// authenticate, and ingest 60 Hz 3-node depth + AI hand tracking packets from
 /// a **VRlizate Desktop Estación Faro** while the Visor runs `.vrlz` natively.
-class VrDesktopBeaconClient extends ChangeNotifier {
+class VrDesktopBeaconClient extends ChangeNotifier with VrSintReactiveMixin {
   VrDesktopBeaconClient({
     this.discoveryPort = VrDesktopBeaconWire.defaultDiscoveryPort,
     this.advertiseCompactAckCapability = true,
