@@ -37,6 +37,7 @@ export 'session/vr_hand_kinematic_solver.dart';
 export 'session/vr_joystick_mini_frame_painter.dart';
 export 'session/vr_marker_orientation_resolver.dart';
 export 'session/vr_passthrough_camera_feed.dart';
+export 'session/vr_rgb_ring_controller_tracker.dart';
 export 'session/vr_spatial_tracking_service.dart';
 export 'session/vr_spatial_tracking_settings.dart';
 export 'session/vr_stereo_spatial_inspector_hud.dart';
