@@ -17,6 +17,8 @@ import 'package:vrlizate/vrlizate.dart'
         VrHeadPoseFusion,
         VrThermalPolicy;
 import 'package:vrlizate_avatar/vrlizate_avatar.dart';
+import 'package:vrlizate_joystick/vrlizate_joystick.dart'
+    show VrMiniControllerSettings;
 import 'package:vrlizate_scene/vrlizate_scene.dart';
 import '../beacon/vr_desktop_autonomous_bridge.dart';
 import '../beacon/vr_desktop_beacon_client.dart';
@@ -997,6 +999,50 @@ class VrSpatialTrackingService extends ChangeNotifier
       _recordAirPaintFromHands(snap);
       return snap;
     }
+    // Official LinYuvo KS31-04 Dual-IMU 3D Hands fallback: when no optical
+    // camera/Faro hands are visible, synthesize real-time Left & Right 3D hand
+    // poses (position + full 6-axis wrist rotation) directly from the paired
+    // split controllers so every 3D VR experience shows live moving hands!
+    final hwSettings = VrMiniControllerSettings.instance;
+    final detected = hwSettings.detectedController.value;
+    if (detected.isConnected && detected.isSplitPair) {
+      final dual = hwSettings.dualHandState.value;
+      if (dual.leftHand.imuActive || dual.rightHand.imuActive) {
+        final leftSample = dual.leftHand.imuActive
+            ? VrTrackedHandSample(
+                headRelativeMeters: dual.leftHand.headRelativePositionMeters,
+                wristOrientation: dual.leftHand.orientation,
+                confidence: 0.92,
+                captureTimestampMicros: now,
+                raised: dual.leftHand.headRelativePositionMeters.y > -0.14,
+                pinchStrength: dual.leftGripPressed ? 1.0 : 0.0,
+              )
+            : null;
+        final rightSample = dual.rightHand.imuActive
+            ? VrTrackedHandSample(
+                headRelativeMeters: dual.rightHand.headRelativePositionMeters,
+                wristOrientation: dual.rightHand.orientation,
+                confidence: 0.92,
+                captureTimestampMicros: now,
+                raised: dual.rightHand.headRelativePositionMeters.y > -0.14 ||
+                    dual.laserActive,
+                pinchStrength: dual.rightGripPressed ? 1.0 : 0.0,
+              )
+            : null;
+        if (leftSample != null || rightSample != null) {
+          final ksSnap = VrTrackedHandsSnapshot(
+            left: leftSample,
+            right: rightSample,
+            timestampMicros: now,
+            sourceLabel: 'LinYuvo KS31-04 Dual-IMU',
+            airPaintActive: _airPaintEnabled,
+          );
+          _recordAirPaintFromHands(ksSnap);
+          return ksSnap;
+        }
+      }
+    }
+
     _airPaintPinchLatched = false;
     recordAirPaintSample(null, drawing: false);
     return null;
