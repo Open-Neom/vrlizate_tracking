@@ -249,6 +249,24 @@ class VrSpatialTrackingService extends ChangeNotifier
   final VrSpatialWindowManager spatialWindowManager = VrSpatialWindowManager();
   VrVMudraFusionState _latestVMudraState = VrVMudraFusionState.idle;
   (int?, int?, int?, int?, int?)? _lastVMudraCaptures;
+  int _lastVMudraSampleAtUs = -1;
+  List<double>? _vMudraSettleAnchor;
+  int _vMudraSettleStartedAtUs = -1;
+  List<double>? _lastClassifiedVMudraPose;
+  int _vMudraEvaluationsCount = 0;
+  int _vMudraSkippedCount = 0;
+
+  /// Spaced sampling window (`µs`) for tri-camera vMudra classification
+  /// (`280 ms` default). Visual hand tracking stays continuous while vMudra
+  /// recognition waits for spaced, settled, differentiated poses.
+  int vMudraSampleWindowMicros = 280000;
+
+  /// Minimum dwell time (`µs`) a visor hand pose must stay steady before
+  /// tri-camera vMudra classification runs (`280 ms` default).
+  int vMudraSettleDurationMicros = 280000;
+
+  int get vMudraEvaluationsCount => _vMudraEvaluationsCount;
+  int get vMudraSkippedCount => _vMudraSkippedCount;
   bool _showSpatialBoundingBoxes = false;
   bool _preferUltraWideCamera = true;
   bool _vMudraControlEnabled = true;
@@ -1153,6 +1171,10 @@ class VrSpatialTrackingService extends ChangeNotifier
     if (!value) {
       vMudraEngine.reset();
       _lastVMudraCaptures = null;
+      _lastVMudraSampleAtUs = -1;
+      _vMudraSettleAnchor = null;
+      _vMudraSettleStartedAtUs = -1;
+      _lastClassifiedVMudraPose = null;
       _latestVMudraState = VrVMudraFusionState.idle;
     }
     notifyListeners();
@@ -1242,7 +1264,56 @@ class VrSpatialTrackingService extends ChangeNotifier
       hasRight ? _lastBeaconRightCaptureUs : null,
     );
     if (_lastVMudraCaptures == captures) return;
+
+    // Decouple continuous visual hand capture from vMudra classification:
+    // keep live bimanual zoom responsive once engaged, and clear cleanly when
+    // all hands leave view, but otherwise only evaluate visor 21-pt vMudras on
+    // a spaced window after the hand has positioned/settled and differs from
+    // the previous classified sample.
+    final hasAnySource =
+        useLandmarks || useRoi || useJoystick || hasLeft || hasRight;
+    final zoomingLive =
+        _latestVMudraState.activeMudra == VrCanonicalVMudra.pranaTelescopeZoom;
+    if (!hasAnySource) {
+      _vMudraSettleAnchor = null;
+      _vMudraSettleStartedAtUs = -1;
+      _lastClassifiedVMudraPose = null;
+      _lastVMudraSampleAtUs = -1;
+    } else if (useLandmarks && !zoomingLive) {
+      if (_lastVMudraSampleAtUs >= 0 &&
+          now >= _lastVMudraSampleAtUs &&
+          now - _lastVMudraSampleAtUs < vMudraSampleWindowMicros) {
+        _vMudraSkippedCount++;
+        return;
+      }
+      _lastVMudraSampleAtUs = now;
+      final poseSig = _extractVisorMudraPoseSignature(mpHands);
+      final anchor = _vMudraSettleAnchor;
+      if (anchor == null || _visorPoseDelta(poseSig, anchor) > 0.068) {
+        // Hand is still moving / repositioning — wait until it settles.
+        _vMudraSettleAnchor = poseSig;
+        _vMudraSettleStartedAtUs = now;
+        _vMudraSkippedCount++;
+        return;
+      }
+      if (now >= _vMudraSettleStartedAtUs &&
+          now - _vMudraSettleStartedAtUs < vMudraSettleDurationMicros) {
+        _vMudraSkippedCount++;
+        return;
+      }
+      final prevClassified = _lastClassifiedVMudraPose;
+      if (prevClassified != null &&
+          _visorPoseDelta(poseSig, prevClassified) < 0.095) {
+        // Settled pose has not changed meaningfully since last classification.
+        _lastVMudraCaptures = captures;
+        _vMudraSkippedCount++;
+        return;
+      }
+      _lastClassifiedVMudraPose = poseSig;
+    }
+
     _lastVMudraCaptures = captures;
+    _vMudraEvaluationsCount++;
     final observations = <VrVMudraCameraObservation>[];
 
     // 1. Prefer visor landmarks over the lower-central skin heuristic.
@@ -1357,6 +1428,45 @@ class VrSpatialTrackingService extends ChangeNotifier
         (fused.targetZoomRatio - _currentCameraZoomRatio).abs() > 0.04) {
       unawaited(setVisorCameraZoomRatio(fused.targetZoomRatio));
     }
+  }
+
+  /// Ultra-lightweight scale-normalized pose vector (`< 25` float ops per hand)
+  /// used to detect whether visor hands have settled and meaningfully changed
+  /// before invoking full tri-camera vMudra classification.
+  static List<double> _extractVisorMudraPoseSignature(
+    List<VrHandLandmarks21> hands,
+  ) {
+    // Fixed 16-slot vector: 8 features for left + 8 for right (present flag,
+    // 5 normalized tip-to-wrist distances, thumb-index pinch, palm center).
+    final out = List<double>.filled(16, 0.0);
+    for (final h in hands) {
+      final pts = h.worldLandmarks ?? h.landmarks;
+      if (pts.length < 21) continue;
+      final base = h.hand == ControllerHand.left ? 0 : 8;
+      final wrist = pts[0];
+      final scale = math.max(0.025, pts[9].distanceTo(wrist));
+      final inv = 1.0 / scale;
+      out[base] = 1.0;
+      out[base + 1] = (pts[4].distanceTo(wrist) * inv * 0.45).clamp(0.0, 1.5);
+      out[base + 2] = (pts[8].distanceTo(wrist) * inv * 0.45).clamp(0.0, 1.5);
+      out[base + 3] = (pts[12].distanceTo(wrist) * inv * 0.45).clamp(0.0, 1.5);
+      out[base + 4] = (pts[16].distanceTo(wrist) * inv * 0.45).clamp(0.0, 1.5);
+      out[base + 5] = (pts[20].distanceTo(wrist) * inv * 0.45).clamp(0.0, 1.5);
+      out[base + 6] = (pts[4].distanceTo(pts[8]) * inv * 0.65).clamp(0.0, 1.5);
+      final palmRef = h.landmarks.length >= 10 ? h.landmarks[9] : pts[9];
+      out[base + 7] = (palmRef.x + palmRef.y) * 0.25;
+    }
+    return out;
+  }
+
+  static double _visorPoseDelta(List<double> a, List<double> b) {
+    if (a.length != b.length) return 1.0;
+    var maxDelta = 0.0;
+    for (var i = 0; i < a.length; i++) {
+      final d = (a[i] - b[i]).abs();
+      if (d > maxDelta) maxDelta = d;
+    }
+    return maxDelta;
   }
 
   VrVisorBeaconFeedback _buildBeaconFeedback() {
